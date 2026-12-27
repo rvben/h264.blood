@@ -89,7 +89,7 @@ Only the optional reference check uses FFmpeg.
 
 ## License
 
-[Apache-2.0](LICENSE). See [NOTICE](NOTICE) for the BSD-2-Clause attribution
+[MIT](LICENSE). See [NOTICE](NOTICE) for the BSD-2-Clause attribution
 for tables derived in part from OpenH264. This package contains source code
 and test clips. It does not ship Cisco's OpenH264 binary. Check the patent
 licensing requirements for your intended use and distribution separately.

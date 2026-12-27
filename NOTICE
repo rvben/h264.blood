@@ -2,7 +2,7 @@ h264.blood
 Derived from the H.264 decoder in BloodNVR.
 Copyright 2026 Ruben J. Jongejan
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+This project is licensed under the MIT License (see LICENSE).
 
 - OpenH264: the numbers of the H.264 standard in tables.blood were checked with and partly taken from
   its tables. BSD 2-Clause License. https://github.com/cisco/openh264
