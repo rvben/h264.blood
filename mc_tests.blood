@@ -1,0 +1,26 @@
+namespace h264
+
+/// A horizontally filtered value of 8.4.2.2.1: often one of the two extremes of the six tap filter.
+@overflow(wrap) priv fn filtered(seed: u64, i: u64) -> i16 {
+    let x = (seed * 0x9E3779B97F4A7C15 + i) * 0xD6E8FEB86659FD93
+    let v = x >> 32
+    if v % 4 == 0 { -2550i16 } else if v % 4 == 1 { 10710i16 } else { ((v >> 2) % 13261).to_i16() - 2550i16 }
+}
+
+test "centre sample matches (x + 512) >> 10 over the whole input range" {
+    for n in 0..20000 {
+        let rows: [i16; 96] = [0i16; 96]
+        for i in 0..96 { rows[i] = filtered(n + 1, i) }
+        let got = std.simd.u8x16.to_array(centre(
+            std.simd.i16x16.load_slice(rows, 0), std.simd.i16x16.load_slice(rows, 16),
+            std.simd.i16x16.load_slice(rows, 32), std.simd.i16x16.load_slice(rows, 48),
+            std.simd.i16x16.load_slice(rows, 64), std.simd.i16x16.load_slice(rows, 80)))
+        for x in 0..16 {
+            let a = rows[x].to_i32() + rows[80 + x].to_i32()
+            let b = rows[16 + x].to_i32() + rows[64 + x].to_i32()
+            let c = rows[32 + x].to_i32() + rows[48 + x].to_i32()
+            let want = std.num.clamp((a - 5 * b + 20 * c + 512) >> 10, 0, 255)
+            assert got[x].to_i32() == want
+        }
+    }
+}

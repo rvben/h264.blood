@@ -1,0 +1,509 @@
+// The macroblock layer: parsing mb_pred(), sub_mb_pred() and residual() and deriving motion.
+namespace h264
+
+// QPc for qPI 30..=51 (Table 8-15)
+priv const QPC_HIGH: [u8; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
+
+priv fn chroma_qp(qp: i32, offset: i32) -> i32 {
+    let q = std.num.clamp(qp + offset, 0, 51)
+    if q < 30 { q } else { QPC_HIGH[(q - 30).to_u64() % 22].to_i32() }
+}
+
+// lists of the two partitions of B mb_type 4..=21, in pairs of 16x8 and 8x16 (Table 7-14)
+priv const B_FIRST: [u8; 9] = [1, 2, 1, 2, 1, 2, 3, 3, 3]
+priv const B_SECOND: [u8; 9] = [1, 2, 2, 1, 3, 3, 1, 2, 3]
+// lists and shapes of the B sub macroblock types (Table 7-18)
+priv const B_SUB_PRED: [u8; 13] = [0, 1, 2, 3, 1, 1, 2, 2, 3, 3, 1, 2, 3]
+priv const B_SUB_SHAPE: [u8; 13] = [0, 0, 0, 0, 1, 2, 1, 2, 1, 2, 3, 3, 3]
+
+/// Width and height in blocks of the partitions of each macroblock shape, and of each 8x8 shape.
+priv const PART_W: [u64; 4] = [4, 4, 2, 2]
+priv const PART_H: [u64; 4] = [4, 2, 4, 2]
+priv const SUB_W: [u64; 4] = [2, 2, 1, 1]
+priv const SUB_H: [u64; 4] = [2, 1, 2, 1]
+priv const SUB_COUNT: [u64; 4] = [1, 2, 2, 4]
+
+priv fn part_count(shape: u64) -> u64 {
+    if shape == PART_16X16 { 1 } else if shape == PART_8X8 { 4 } else { 2 }
+}
+
+/// The first block of partition `p` in the caches.
+@overflow(wrap) priv fn part_at(shape: u64, p: u64) -> u64 {
+    if shape == PART_16X8 {
+        at40(0, p * 2)
+    } else if shape == PART_8X16 {
+        at40(p * 2, 0)
+    } else {
+        at40((p & 1) * 2, (p >> 1) * 2)
+    }
+}
+
+/// The first block of sub partition `j` within the 8x8 block that starts at `at`.
+@overflow(wrap) priv fn sub_at(at: u64, shape: u64, j: u64) -> u64 {
+    if shape == 1 {
+        at + j * 8
+    } else if shape == 2 {
+        at + j
+    } else {
+        at + (j & 1) + (j >> 1) * 8
+    }
+}
+
+/// The raster position (x + 4 * y) of luma4x4BlkIdx `k`.
+@inline @overflow(wrap) priv fn blk_x(k: u64) -> u64 { (k & 1) + ((k >> 2) & 1) * 2 }
+
+@inline @overflow(wrap) priv fn blk_y(k: u64) -> u64 { ((k >> 1) & 1) + ((k >> 3) & 1) * 2 }
+
+/// Sets the position of the macroblock and which neighbours belong to the same slice.
+priv fn locate(mut mb: Mb, s: Slice, info: [MbInfo], addr: u64) {
+    mb.addr = addr
+    mb.x = addr % s.mbw
+    mb.y = addr / s.mbw
+    mb.a = NONE
+    mb.b = NONE
+    mb.c = NONE
+    mb.d = NONE
+    if mb.x > 0 && info[addr - 1].slice == s.number { mb.a = addr - 1 }
+    if mb.y > 0 {
+        let up = addr - s.mbw
+        if info[up].slice == s.number { mb.b = up }
+        if mb.x + 1 < s.mbw && info[up + 1].slice == s.number { mb.c = up + 1 }
+        if mb.x > 0 && info[up - 1].slice == s.number { mb.d = up - 1 }
+    }
+}
+
+/// Fills the intra mode cache: -1 where the neighbour does not exist for prediction.
+@overflow(wrap) priv fn load_modes(mut mb: Mb, info: [MbInfo], constrained: bool) {
+    let top: i8 = -1
+    let left: i8 = -1
+    if mb.b != NONE && !(constrained && info[mb.b].flags & F_INTRA == 0) {
+        for i in 0..4 { mb.modes[at40(i, 0) - 8] = info[mb.b].modes[12 + i] }
+    } else {
+        for i in 0..4 { mb.modes[at40(i, 0) - 8] = top }
+    }
+    if mb.a != NONE && !(constrained && info[mb.a].flags & F_INTRA == 0) {
+        for i in 0..4 { mb.modes[at40(0, i) - 1] = info[mb.a].modes[3 + 4 * i] }
+    } else {
+        for i in 0..4 { mb.modes[at40(0, i) - 1] = left }
+    }
+}
+
+priv fn predicted_mode(mb: Mb, at: u64) -> i8 {
+    let a = mb.modes[at - 1]
+    let b = mb.modes[at - 8]
+    if a < 0 || b < 0 { 2i8 } else { std.num.min(a, b) }
+}
+
+/// Fills the coefficient count caches with the neighbouring blocks. `missing` stands for a
+/// neighbour outside the slice.
+@overflow(wrap) priv fn load_counts(mut mb: Mb, info: [MbInfo], missing: u8) {
+    for i in 0..4 {
+        mb.nz[0][at40(i, 0) - 8] = if mb.b != NONE { info[mb.b].nz[12 + i] } else { missing }
+        mb.nz[0][at40(0, i) - 1] = if mb.a != NONE { info[mb.a].nz[3 + 4 * i] } else { missing }
+    }
+    for c in 0..2 {
+        let base = 16 + c * 4
+        for i in 0..2 {
+            mb.nz[c + 1][at40(i, 0) - 8] = if mb.b != NONE { info[mb.b].nz[base + 2 + i] } else { missing }
+            mb.nz[c + 1][at40(0, i) - 1] = if mb.a != NONE { info[mb.a].nz[base + 1 + 2 * i] } else { missing }
+        }
+    }
+}
+
+/// nC of 9.2.1 from the counts of the blocks to the left and above.
+@inline @overflow(wrap) priv fn count_context(mb: Mb, plane: u64, at: u64) -> i32 {
+    let a = mb.nz[plane][at - 1]
+    let b = mb.nz[plane][at - 8]
+    if a != NZ_UNAVAILABLE && b != NZ_UNAVAILABLE {
+        ((a.to_u32() + b.to_u32() + 1) >> 1).to_i32()
+    } else if a != NZ_UNAVAILABLE {
+        a.to_i32()
+    } else if b != NZ_UNAVAILABLE {
+        b.to_i32()
+    } else {
+        0
+    }
+}
+
+priv fn dc_flag(mb: Mb, info: [MbInfo], n: u64, bit: u8) -> u64 {
+    if n == NONE {
+        if mb.flags & F_INTRA != 0 { 1 } else { 0 }
+    } else if info[n].dc & bit != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Parses one residual block into `mb.block` and returns its number of nonzero coefficients. For
+/// CABAC, `inc` is the context increment of coded_block_flag, or 4 when there is no flag.
+priv fn residual_block(mut e: Entropy, mut mb: Mb, cat: u64, max: u64, nc: i32, inc: u64) -> u64 {
+    if !e.cabac { return residual_cavlc(mut e.bits, e.vlc, nc, max, mut mb.block) }
+    if inc < 4 {
+        if e.cab.decision(CBF_OFFSET[cat % 5] + inc) == 0 {
+            mb.block.n = 0
+            return 0
+        }
+    }
+    residual_cabac(mut e.cab, cat, max, mut mb.block)
+}
+
+@inline @overflow(wrap) priv fn flag_context(mb: Mb, plane: u64, at: u64) -> u64 {
+    (if mb.nz[plane][at - 1] != 0 { 1u64 } else { 0u64 }) + (if mb.nz[plane][at - 8] != 0 { 2u64 } else { 0u64 })
+}
+
+/// residual() of 7.3.5.3: parses all blocks and leaves their scaled coefficients in `mb.coef`.
+@overflow(wrap) priv fn read_residual(mut e: Entropy, mut mb: Mb, s: Slice, info: [MbInfo], scales: Scales) {
+    let intra = mb.flags & F_INTRA != 0
+    let missing: u8 = if !e.cabac { NZ_UNAVAILABLE } else if intra { 1u8 } else { 0u8 }
+    load_counts(mut mb, info, missing)
+    let list: u64 = if intra { 0 } else { 3 }
+    let qp = s.qp
+    let base4 = list * 96 + (qp % 6).to_u64() * 16
+    if mb.flags & F_I16 != 0 {
+        let inc = dc_flag(mb, info, mb.a, 1) + 2 * dc_flag(mb, info, mb.b, 1)
+        let nc = count_context(mb, 0, at40(0, 0))
+        if residual_block(mut e, mut mb, 0, 16, nc, inc) > 0 {
+            mb.dc = mb.dc | 1
+            luma_dc(mb.block, scales.s4[base4], qp, mut mb.dcs)
+            for k in 0..16 { mb.coef[k * 16] = mb.dcs[blk_y(k) * 4 + blk_x(k)].to_i16() }
+        }
+    }
+    for i8 in 0..4 {
+        let coded = (mb.cbp >> i8.to_u32()) & 1 != 0
+        if mb.flags & F_T8 != 0 {
+            let b8 = (if intra { 0u64 } else { 1u64 }) * 384 + (qp % 6).to_u64() * 64
+            if coded && e.cabac {
+                let n = residual_block(mut e, mut mb, 5, 64, 0, 4)
+                dequant8(mb.block, scales.s8[b8..b8 + 64], qp, mut mb.coef[i8 * 64..i8 * 64 + 64])
+                for j in 0..4 {
+                    let k = i8 * 4 + j
+                    mb.nz[0][at40(blk_x(k), blk_y(k))] = std.num.min(n, 16).to_u8()
+                }
+            } else {
+                for j in 0..4 {
+                    let k = i8 * 4 + j
+                    let at = at40(blk_x(k), blk_y(k))
+                    let n: u64 = 0
+                    if coded {
+                        let nc = count_context(mb, 0, at)
+                        n = residual_block(mut e, mut mb, 2, 16, nc, 4)
+                        // CAVLC codes an 8x8 block as four interleaved runs of its scan
+                        for i in 0..mb.block.n {
+                            mb.block.pos[i & 63] = (mb.block.pos[i & 63].to_u64() * 4 + j).to_u8()
+                        }
+                        dequant8(mb.block, scales.s8[b8..b8 + 64], qp, mut mb.coef[i8 * 64..i8 * 64 + 64])
+                    }
+                    mb.nz[0][at] = n.to_u8()
+                }
+            }
+        } else {
+            for j in 0..4 {
+                let k = i8 * 4 + j
+                let at = at40(blk_x(k), blk_y(k))
+                let n: u64 = 0
+                if coded {
+                    let ac = mb.flags & F_I16 != 0
+                    let cat: u64 = if ac { 1 } else { 2 }
+                    let max: u64 = if ac { 15 } else { 16 }
+                    let nc = count_context(mb, 0, at)
+                    let inc = flag_context(mb, 0, at)
+                    n = residual_block(mut e, mut mb, cat, max, nc, inc)
+                    if n > 0 {
+                        let first: u64 = if ac { 1 } else { 0 }
+                        dequant4(mb.block, first, scales.s4[base4..base4 + 16], qp, mut mb.coef[k * 16..k * 16 + 16])
+                    }
+                }
+                mb.nz[0][at] = n.to_u8()
+            }
+        }
+    }
+    let chroma = mb.cbp >> 4
+    let qpc: [i32; 2] = [chroma_qp(qp, s.pps.chroma_qp_offset), chroma_qp(qp, s.pps.chroma_qp_offset2)]
+    if chroma != 0 {
+        for c in 0..2 {
+            let bit = (2u8) << c.to_u8()
+            let inc = dc_flag(mb, info, mb.a, bit) + 2 * dc_flag(mb, info, mb.b, bit)
+            if residual_block(mut e, mut mb, 3, 4, -1, inc) > 0 {
+                mb.dc = mb.dc | bit
+                let q = qpc[c]
+                let at = (list + 1 + c) * 96 + (q % 6).to_u64() * 16
+                chroma_dc(mb.block, scales.s4[at], q, mut mb.dcs)
+                for j in 0..4 { mb.coef[256 + c * 64 + j * 16] = mb.dcs[j].to_i16() }
+            }
+        }
+    }
+    for c in 0..2 {
+        let q = qpc[c]
+        let from = (list + 1 + c) * 96 + (q % 6).to_u64() * 16
+        for j in 0..4 {
+            let at = at40(j & 1, j >> 1)
+            let n: u64 = 0
+            if chroma == 2 {
+                let nc = count_context(mb, c + 1, at)
+                let inc = flag_context(mb, c + 1, at)
+                n = residual_block(mut e, mut mb, 4, 15, nc, inc)
+                if n > 0 {
+                    let k = 256 + c * 64 + j * 16
+                    dequant4(mb.block, 1, scales.s4[from..from + 16], q, mut mb.coef[k..k + 16])
+                }
+            }
+            mb.nz[c + 1][at] = n.to_u8()
+        }
+    }
+}
+
+/// Stores absolute motion vector differences over a partition of the CABAC context cache.
+@overflow(wrap) priv fn fill_mvd(mut mb: Mb, l: u64, at: u64, w: u64, h: u64, mv: Mv) {
+    let x = std.num.min(mv.x.to_i32(), 64)
+    let y = std.num.min(mv.y.to_i32(), 64)
+    let ax = std.num.min(if x < 0 { 0 - x } else { x }, 64).to_u8()
+    let ay = std.num.min(if y < 0 { 0 - y } else { y }, 64).to_u8()
+    for j in 0..h {
+        for i in 0..w {
+            let k = (at + j * 8 + i) % 40
+            mb.mvd_abs[l][k][0] = ax
+            mb.mvd_abs[l][k][1] = ay
+        }
+    }
+}
+
+/// ref_idx and mvd of all partitions of an inter macroblock.
+@overflow(wrap) priv fn read_motion(mut e: Entropy, mut mb: Mb, s: Slice, ref0: bool) {
+    let shape = mb.shape
+    let parts = part_count(shape)
+    let lists: u64 = if s.head.kind == SLICE_B { 2 } else { 1 }
+    for p in 0..parts {
+        if mb.pred[p] == 0 {
+            let at = part_at(shape, p)
+            for j in 0..4 { mb.direct[sub_at(at, 3, j)] = 1 }
+        }
+    }
+    for l in 0..lists {
+        for p in 0..parts {
+            let at = part_at(shape, p)
+            let r: i8 = -1
+            if (mb.pred[p] >> l.to_u8()) & 1 != 0 {
+                r = 0i8
+                if s.head.num_ref[l] > 1 && !ref0 {
+                    r = read_ref_idx(mut e, mb, l, at, s.head.num_ref[l]).to_i8()
+                }
+            }
+            mb.part_ref[l][p] = r
+            fill_motion(mut mb, l, at, PART_W[shape % 4], PART_H[shape % 4], r, ZERO_MV)
+        }
+    }
+    for l in 0..lists {
+        for p in 0..parts {
+            if (mb.pred[p] >> l.to_u8()) & 1 == 0 { continue }
+            let at = part_at(shape, p)
+            let sub = mb.sub[p].to_u64() % 4
+            let count = if shape == PART_8X8 { SUB_COUNT[sub] } else { 1u64 }
+            for j in 0..count {
+                let k = if shape == PART_8X8 { sub_at(at, sub, j) } else { at }
+                let d = read_mvd(mut e, mb, l, k)
+                mb.mvd[l][p * 4 + j] = d
+                if e.cabac {
+                    let w = if shape == PART_8X8 { SUB_W[sub] } else { PART_W[shape % 4] }
+                    let h = if shape == PART_8X8 { SUB_H[sub] } else { PART_H[shape % 4] }
+                    fill_mvd(mut mb, l, k, w, h, d)
+                }
+            }
+        }
+    }
+}
+
+/// Turns the parsed reference indices and differences into the motion of every block.
+@overflow(wrap) priv fn derive_motion(mut mb: Mb, s: Slice, col: Picture) {
+    let b_slice = s.head.kind == SLICE_B
+    let lists: u64 = if b_slice { 2 } else { 1 }
+    let shape = mb.shape
+    let parts = part_count(shape)
+    let direct = false
+    for p in 0..parts {
+        if mb.pred[p] == 0 { direct = true }
+    }
+    let spatial = if direct && s.head.spatial_direct { spatial_direct(mb) } else {
+        Spatial { refs: [-1i8; 2], mv: [ZERO_MV; 2] }
+    }
+    clear_own_refs(mut mb, lists)
+    for p in 0..parts {
+        let at = part_at(shape, p)
+        if mb.pred[p] == 0 {
+            direct_8x8(mut mb, s, col, spatial, p)
+            continue
+        }
+        for l in 0..lists {
+            let r = mb.part_ref[l][p]
+            let sub = mb.sub[p].to_u64() % 4
+            let count = if shape == PART_8X8 { SUB_COUNT[sub] } else { 1u64 }
+            let w = if shape == PART_8X8 { SUB_W[sub] } else { PART_W[shape % 4] }
+            let h = if shape == PART_8X8 { SUB_H[sub] } else { PART_H[shape % 4] }
+            for j in 0..count {
+                let k = if shape == PART_8X8 { sub_at(at, sub, j) } else { at }
+                if r < 0 {
+                    fill_motion(mut mb, l, k, w, h, -1i8, ZERO_MV)
+                    continue
+                }
+                let rule = if shape == PART_16X8 {
+                    if p == 0 { PREDICT_UP } else { PREDICT_LEFT }
+                } else if shape == PART_8X16 {
+                    if p == 0 { PREDICT_LEFT } else { PREDICT_DIAGONAL }
+                } else {
+                    PREDICT_MEDIAN
+                }
+                let mvp = predict_mv(mb, l, k, w, r, rule)
+                let d = mb.mvd[l][p * 4 + j]
+                fill_motion(mut mb, l, k, w, h, r, Mv { x: mvp.x + d.x, y: mvp.y + d.y })
+            }
+        }
+    }
+}
+
+/// Parses one macroblock that is not skipped: everything up to its samples.
+@overflow(wrap) priv fn read_macroblock(mut e: Entropy, mut mb: Mb, mut s: Slice, info: [MbInfo], scales: Scales) {
+    let kind = s.head.kind
+    let t = read_mb_type(mut e, info, mb, kind)
+    let intra_from: u64 = if kind == SLICE_I { 0 } else if kind == SLICE_P { 5 } else { 23 }
+    mb.flags = 0
+    mb.cbp = 0
+    mb.dc = 0
+    mb.shape = PART_16X16
+    mb.pred = [0u8; 4]
+    mb.sub = [0u8; 4]
+    let inferred = s.sps.direct_8x8_inference
+    if t >= intra_from {
+        let it = t - intra_from
+        mb.flags = F_INTRA
+        if it == 25 {
+            mb.flags = mb.flags | F_PCM
+            return
+        }
+        if it == 0 {
+            mb.flags = mb.flags | F_NXN
+            if s.pps.transform_8x8 && read_t8_flag(mut e, info, mb) { mb.flags = mb.flags | F_T8 }
+            load_modes(mut mb, info, s.pps.constrained_intra)
+            if mb.flags & F_T8 != 0 {
+                for i in 0..4 {
+                    let at = at40((i & 1) * 2, (i >> 1) * 2)
+                    let mode = read_intra_mode(mut e, predicted_mode(mb, at))
+                    for j in 0..4 { mb.modes[sub_at(at, 3, j)] = mode }
+                }
+            } else {
+                for k in 0..16 {
+                    let at = at40(blk_x(k), blk_y(k))
+                    mb.modes[at] = read_intra_mode(mut e, predicted_mode(mb, at))
+                }
+            }
+        } else {
+            mb.flags = mb.flags | F_I16
+            mb.i16_mode = (it - 1) % 4
+            let chroma = ((it - 1) / 4) % 3
+            let luma: u32 = if it >= 13 { 15 } else { 0 }
+            mb.cbp = luma | (chroma.to_u32() << 4)
+        }
+        mb.chroma_mode = read_chroma_mode(mut e, info, mb)
+    } else if kind == SLICE_P {
+        mb.shape = std.num.min(t, 3)
+        mb.pred = [1u8; 4]
+        if mb.shape == PART_8X8 {
+            for i in 0..4 { mb.sub[i] = read_sub_type(mut e, false).to_u8() }
+        }
+        read_motion(mut e, mut mb, s, t == 4)
+    } else if t == 0 {
+        mb.flags = F_DIRECT16
+        mb.shape = PART_8X8
+        for i in 0..16 { mb.direct[at40(blk_x(i), blk_y(i))] = 1 }
+    } else {
+        if t <= 3 {
+            mb.pred[0] = t.to_u8()
+        } else if t <= 21 {
+            mb.shape = if t % 2 == 0 { PART_16X8 } else { PART_8X16 }
+            mb.pred[0] = B_FIRST[((t - 4) / 2) % 9]
+            mb.pred[1] = B_SECOND[((t - 4) / 2) % 9]
+        } else {
+            mb.shape = PART_8X8
+            for i in 0..4 {
+                let st = read_sub_type(mut e, true) % 13
+                mb.pred[i] = B_SUB_PRED[st]
+                mb.sub[i] = B_SUB_SHAPE[st]
+            }
+        }
+        read_motion(mut e, mut mb, s, false)
+    }
+    let intra = mb.flags & F_INTRA != 0
+    if mb.flags & F_I16 == 0 {
+        mb.cbp = read_cbp(mut e, info, mb, intra)
+        if !intra && s.pps.transform_8x8 && mb.cbp & 15 != 0 {
+            // sub blocks smaller than 8x8 rule out the 8x8 transform
+            let allowed = mb.flags & F_DIRECT16 == 0 || inferred
+            if mb.shape == PART_8X8 && mb.flags & F_DIRECT16 == 0 {
+                for i in 0..4 {
+                    if mb.pred[i] == 0 {
+                        if !inferred { allowed = false }
+                    } else if mb.sub[i] != 0 {
+                        allowed = false
+                    }
+                }
+            }
+            if allowed && read_t8_flag(mut e, info, mb) { mb.flags = mb.flags | F_T8 }
+        }
+    }
+    if mb.cbp != 0 || mb.flags & F_I16 != 0 {
+        let delta = read_qp_delta(mut e, s.qp_delta_nonzero).to_i32()
+        s.qp_delta_nonzero = delta != 0
+        s.qp = (s.qp + delta + 52) % 52
+        read_residual(mut e, mut mb, s, info, scales)
+    } else {
+        s.qp_delta_nonzero = false
+        for p in 0..3 {
+            for y in 0..4 {
+                for x in 0..4 { mb.nz[p][at40(x, y)] = 0 }
+            }
+        }
+    }
+}
+
+/// Records what later macroblocks and the deblocking filter need of this one.
+@overflow(wrap) priv fn record(mb: Mb, s: Slice, mut info: [MbInfo]) {
+    let m = NO_MB
+    let pcm = mb.flags & F_PCM != 0
+    m.slice = s.number
+    m.flags = mb.flags
+    m.cbp = mb.cbp
+    m.qp = if pcm { 0i32 } else { s.qp }
+    m.dc = if pcm { 7u8 } else { mb.dc }
+    if mb.flags & F_INTRA != 0 && !pcm { m.chroma_mode = mb.chroma_mode.to_u8() }
+    for i in 0..4 {
+        if (mb.direct[at40((i & 1) * 2, (i >> 1) * 2)]) != 0 && mb.flags & (F_INTRA | F_SKIP) == 0 {
+            m.direct = m.direct | (1u8 << i.to_u8())
+        }
+    }
+    if mb.flags & (F_SKIP | F_DIRECT16) != 0 { m.direct = 15 }
+    if pcm {
+        for i in 0..24 { m.nz[i] = 16 }
+    } else {
+        for y in 0..4 {
+            for x in 0..4 { m.nz[y * 4 + x] = mb.nz[0][at40(x, y)] }
+        }
+        for c in 0..2 {
+            for j in 0..4 { m.nz[16 + c * 4 + j] = mb.nz[c + 1][at40(j & 1, j >> 1)] }
+        }
+    }
+    if mb.flags & F_NXN != 0 {
+        for y in 0..4 {
+            for x in 0..4 { m.modes[y * 4 + x] = mb.modes[at40(x, y)] }
+        }
+    }
+    if mb.flags & (F_INTRA | F_SKIP | F_DIRECT16) == 0 {
+        for l in 0..2 {
+            for i in 0..4 {
+                for c in 0..2 {
+                    m.mvd_r[l * 8 + 2 * i + c] = mb.mvd_abs[l][at40(3, i)][c]
+                    m.mvd_b[l * 8 + 2 * i + c] = mb.mvd_abs[l][at40(i, 3)][c]
+                }
+            }
+        }
+    }
+    info[mb.addr] = m
+}

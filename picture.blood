@@ -1,0 +1,76 @@
+// A decoded frame with the motion data that later pictures and the deblocking filter need.
+namespace h264
+
+/// A motion vector in quarter luma samples.
+@derive(Copy, Eq) struct Mv {
+    x: i16,
+    y: i16,
+}
+
+const ZERO_MV: Mv = Mv { x: 0, y: 0 }
+
+priv const UNUSED: u8 = 0
+priv const SHORT_TERM: u8 = 1
+priv const LONG_TERM: u8 = 2
+
+struct Picture {
+    // planes without padding: stride is 16 * width in macroblocks, half of that for chroma
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    // per 4x4 block in raster order, one entry per list
+    mv0: Vec<Mv>,
+    mv1: Vec<Mv>,
+    // reference index used in this picture, -1 when the list is not used
+    ref0: Vec<i8>,
+    ref1: Vec<i8>,
+    // identity of the referenced picture, 0 when the list is not used
+    rid0: Vec<u32>,
+    rid1: Vec<u32>,
+    id: u32,
+    poc: i32,
+    frame_num: u64,
+    // frame_num relative to the current picture (8.2.4.1)
+    wrap: i64,
+    long_idx: u64,
+    mark: u8,
+    // made up for a gap in frame_num or for a restart: never shown
+    non_existing: bool,
+}
+
+fn Picture.new() -> Picture {
+    Picture {
+        y: [], u: [], v: [], mv0: [], mv1: [], ref0: [], ref1: [], rid0: [], rid1: [],
+        id: 0, poc: 0, frame_num: 0, wrap: 0, long_idx: 0, mark: UNUSED, non_existing: false,
+    }
+}
+
+/// Gives the picture the buffers of a `mbw` x `mbh` macroblock frame.
+fn Picture.alloc(mut p: Picture, mbw: u64, mbh: u64) {
+    let n = mbw * mbh
+    if p.y.len() == n * 256 && p.mv0.len() == n * 16 { return }
+    p.y = Vec.filled(n * 256, 0u8)
+    p.u = Vec.filled(n * 64, 128u8)
+    p.v = Vec.filled(n * 64, 128u8)
+    p.mv0 = Vec.filled(n * 16, ZERO_MV)
+    p.mv1 = Vec.filled(n * 16, ZERO_MV)
+    p.ref0 = Vec.filled(n * 16, -1i8)
+    p.ref1 = Vec.filled(n * 16, -1i8)
+    p.rid0 = Vec.filled(n * 16, 0u32)
+    p.rid1 = Vec.filled(n * 16, 0u32)
+}
+
+/// Makes the picture mid grey without motion, as a stand-in for a picture that was never decoded.
+fn Picture.blank(mut p: Picture) {
+    for i in 0..p.y.len() { p.y[i] = 128 }
+    for i in 0..p.u.len() { p.u[i] = 128 }
+    for i in 0..p.v.len() { p.v[i] = 128 }
+    for i in 0..p.mv0.len() {
+        p.mv0[i] = ZERO_MV
+        p.mv1[i] = ZERO_MV
+        p.ref0[i] = -1i8
+        p.ref1[i] = -1i8
+        p.rid0[i] = 0
+        p.rid1[i] = 0
+    }
+}

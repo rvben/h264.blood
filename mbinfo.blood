@@ -1,0 +1,117 @@
+// What the decoder keeps of every macroblock of the current picture, and the working state of the
+// macroblock being decoded with the values of its neighbours around it.
+namespace h264
+
+priv const NONE: u64 = 1099511627776
+
+priv const F_INTRA: u32 = 1
+priv const F_I16: u32 = 2
+// I_NxN: intra 4x4, or intra 8x8 together with F_T8
+priv const F_NXN: u32 = 4
+priv const F_PCM: u32 = 8
+priv const F_SKIP: u32 = 16
+// B_Skip or B_Direct_16x16
+priv const F_DIRECT16: u32 = 32
+priv const F_T8: u32 = 64
+
+priv const PART_16X16: u64 = 0
+priv const PART_16X8: u64 = 1
+priv const PART_8X16: u64 = 2
+priv const PART_8X8: u64 = 3
+
+@derive(Copy) struct MbInfo {
+    // number of the slice within the picture, from 1; 0 while not decoded
+    slice: u32,
+    flags: u32,
+    // luma in bits 0..3, chroma in bits 4..5
+    cbp: u32,
+    qp: i32,
+    chroma_mode: u8,
+    // coded_block_flag of the DC blocks: bit 0 luma, 1 Cb, 2 Cr
+    dc: u8,
+    // 8x8 blocks predicted in direct mode
+    direct: u8,
+    // coefficient counts: 16 luma, 4 Cb, 4 Cr, raster order
+    nz: [u8; 24],
+    // intra 4x4 prediction modes in raster order
+    modes: [i8; 16],
+    // absolute motion vector differences of the right column and bottom row, list * 8 + 2 * i + comp
+    mvd_r: [u8; 16],
+    mvd_b: [u8; 16],
+}
+
+priv const NO_MB: MbInfo = MbInfo {
+    slice: 0, flags: 0, cbp: 0, qp: 0, chroma_mode: 0, dc: 0, direct: 0, nz: [0u8; 24], modes: [2i8; 16],
+    mvd_r: [0u8; 16], mvd_b: [0u8; 16],
+}
+
+/// Position of block (x, y), x in -1..=4 and y in -1..4, in the 40 entry neighbourhood caches.
+@inline @overflow(wrap) priv fn at40(x: u64, y: u64) -> u64 { (9 + x + 8 * y) % 40 }
+
+priv const NZ_UNAVAILABLE: u8 = 255
+
+/// The macroblock being decoded.
+struct Mb {
+    x: u64,
+    y: u64,
+    addr: u64,
+    // neighbouring macroblocks of the same slice, or NONE
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    flags: u32,
+    shape: u64,
+    // lists used by each partition (bit 0 list 0, bit 1 list 1); 0 is direct
+    pred: [u8; 4],
+    // shape of each 8x8 partition: 0 8x8, 1 8x4, 2 4x8, 3 4x4
+    sub: [u8; 4],
+    i16_mode: u64,
+    chroma_mode: u64,
+    cbp: u32,
+    dc: u8,
+    part_ref: [[i8; 4]; 2],
+    // motion vector differences by first block of each partition
+    mvd: [[Mv; 16]; 2],
+    nz: [[u8; 40]; 3],
+    modes: [i8; 40],
+    mv: [[Mv; 40]; 2],
+    refs: [[i8; 40]; 2],
+    mvd_abs: [[[u8; 2]; 40]; 2],
+    direct: [u8; 40],
+    // dequantised coefficients: 16 luma blocks, 4 Cb, 4 Cr
+    coef: [i16; 384],
+    dcs: [i32; 16],
+    block: Coeffs,
+}
+
+fn Mb.new() -> Mb {
+    Mb {
+        x: 0, y: 0, addr: 0, a: NONE, b: NONE, c: NONE, d: NONE, flags: 0, shape: 0, pred: [0u8; 4],
+        sub: [0u8; 4], i16_mode: 0, chroma_mode: 0, cbp: 0, dc: 0, part_ref: [[0i8; 4]; 2],
+        mvd: [[ZERO_MV; 16]; 2], nz: [[0u8; 40]; 3], modes: [0i8; 40], mv: [[ZERO_MV; 40]; 2],
+        refs: [[-2i8; 40]; 2], mvd_abs: [[[0u8; 2]; 40]; 2], direct: [0u8; 40], coef: [0i16; 384],
+        dcs: [0i32; 16], block: Coeffs.new(),
+    }
+}
+
+/// State of the slice being decoded.
+struct Slice {
+    head: SliceHeader,
+    sps: Sps,
+    pps: Pps,
+    number: u32,
+    mbw: u64,
+    mbh: u64,
+    poc: i32,
+    qp: i32,
+    // the previous macroblock changed the quantiser
+    qp_delta_nonzero: bool,
+    // macroblocks still to be skipped, and whether the run has been read (CAVLC)
+    skip_run: u64,
+    run_read: bool,
+    lists: [[RefEntry; 16]; 2],
+    // for temporal direct and implicit weights, by list 0 and list 1 index
+    dist_scale: [i32; 16],
+    implicit: [i16; 256],
+}

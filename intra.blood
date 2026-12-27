@@ -1,0 +1,270 @@
+// Intra sample prediction (8.3). Samples of neighbouring blocks are read from the plane itself, which
+// holds them unfiltered until the whole picture is deblocked. Modes that need samples that do not
+// exist (only damaged streams ask for them) predict from grey.
+namespace h264
+
+priv const AVAIL_LEFT: u32 = 1
+priv const AVAIL_UP: u32 = 2
+priv const AVAIL_CORNER: u32 = 4
+priv const AVAIL_UP_RIGHT: u32 = 8
+
+@inline(always) @overflow(wrap) priv fn avg2(a: u8, b: u8) -> u8 { ((a.to_u32() + b.to_u32() + 1) >> 1).to_u8() }
+
+@inline(always) @overflow(wrap) priv fn avg3(a: u8, b: u8, c: u8) -> u8 {
+    ((a.to_u32() + 2 * b.to_u32() + c.to_u32() + 2) >> 2).to_u8()
+}
+
+/// The reference samples of an NxN block as one line: left samples from the bottom up in
+/// `e[0..N]`, the corner at `e[N]`, then 2N samples from above.
+priv fn gather(plane: [u8], at: u64, stride: u64, n: u64, avail: u32, mut e: [u8; 25]) {
+    if avail & AVAIL_LEFT != 0 {
+        for y in 0..n { e[n - 1 - y] = plane[at + y * stride - 1] }
+    }
+    if avail & AVAIL_CORNER != 0 { e[n] = plane[at - stride - 1] }
+    if avail & AVAIL_UP != 0 {
+        let up = at - stride
+        for x in 0..n { e[n + 1 + x] = plane[up + x] }
+        if avail & AVAIL_UP_RIGHT != 0 {
+            for x in n..2 * n { e[n + 1 + x] = plane[up + x] }
+        } else {
+            for x in n..2 * n { e[n + 1 + x] = plane[up + n - 1] }
+        }
+    }
+}
+
+/// The reference filtering of 8x8 intra prediction (8.3.2.2.2).
+priv fn filter_edge8(e: [u8; 25], avail: u32) -> [u8; 25] {
+    let f = e
+    let left = avail & AVAIL_LEFT != 0
+    let up = avail & AVAIL_UP != 0
+    let corner = avail & AVAIL_CORNER != 0
+    if up {
+        f[9] = if corner { avg3(e[8], e[9], e[10]) } else { avg3(e[9], e[9], e[10]) }
+        for x in 10..24 { f[x] = avg3(e[x - 1], e[x], e[x + 1]) }
+        f[24] = avg3(e[23], e[24], e[24])
+    }
+    if corner {
+        if up && left {
+            f[8] = avg3(e[9], e[8], e[7])
+        } else if up {
+            f[8] = avg3(e[8], e[8], e[9])
+        } else if left {
+            f[8] = avg3(e[8], e[8], e[7])
+        }
+    }
+    if left {
+        f[7] = if corner { avg3(e[8], e[7], e[6]) } else { avg3(e[7], e[7], e[6]) }
+        for k in 1..7 { f[k] = avg3(e[k + 1], e[k], e[k - 1]) }
+        f[0] = avg3(e[1], e[0], e[0])
+    }
+    f
+}
+
+priv fn fill_block(mut plane: [u8], at: u64, stride: u64, w: u64, h: u64, value: u8) {
+    for y in 0..h {
+        let row = at + y * stride
+        for x in 0..w { plane[row + x] = value }
+    }
+}
+
+/// Predicts a 4x4 (`n` = 4) or 8x8 (`n` = 8) block with intra mode `mode`.
+@overflow(wrap) priv fn predict_square(mut plane: [u8], at: u64, stride: u64, n: u64, mode: i8, avail: u32) {
+    let e: [u8; 25] = [128u8; 25]
+    gather(plane, at, stride, n, avail, mut e)
+    if n == 8 { e = filter_edge8(e, avail) }
+    let top = n + 1
+    if mode == 2 {
+        let left = avail & AVAIL_LEFT != 0
+        let up = avail & AVAIL_UP != 0
+        let sum_left: u32 = 0
+        let sum_up: u32 = 0
+        for i in 0..n {
+            sum_left += e[i].to_u32()
+            sum_up += e[top + i].to_u32()
+        }
+        let log: u32 = if n == 4 { 2 } else { 3 }
+        let dc: u32 = if left && up {
+            (sum_left + sum_up + n.to_u32()) >> (log + 1)
+        } else if left {
+            (sum_left + n.to_u32() / 2) >> log
+        } else if up {
+            (sum_up + n.to_u32() / 2) >> log
+        } else {
+            128
+        }
+        fill_block(mut plane, at, stride, n, n, dc.to_u8())
+        return
+    }
+    for y in 0..n {
+        let row = at + y * stride
+        for x in 0..n {
+            let v: u8 = if mode == 0 {
+                e[top + x]
+            } else if mode == 1 {
+                e[n - 1 - y]
+            } else if mode == 3 {
+                // diagonal down left
+                let k = top + x + y
+                if x + y == 2 * n - 2 { avg3(e[k], e[k + 1], e[k + 1]) } else { avg3(e[k], e[k + 1], e[k + 2]) }
+            } else if mode == 4 {
+                // diagonal down right
+                let k = n + x - y
+                avg3(e[k - 1], e[k], e[k + 1])
+            } else if mode == 5 {
+                // vertical right
+                if 2 * x + 1 > y {
+                    let k = n + x - (y >> 1)
+                    if (y & 1) == 0 { avg2(e[k], e[k + 1]) } else { avg3(e[k - 1], e[k], e[k + 1]) }
+                } else if 2 * x + 1 == y {
+                    avg3(e[n - 1], e[n], e[n + 1])
+                } else {
+                    let k = n + 1 + 2 * x - y
+                    avg3(e[k - 1], e[k], e[k + 1])
+                }
+            } else if mode == 6 {
+                // horizontal down
+                if 2 * y >= x {
+                    let k = n - y + (x >> 1)
+                    if (x & 1) == 0 { avg2(e[k], e[k - 1]) } else { avg3(e[k - 1], e[k], e[k + 1]) }
+                } else if 2 * y + 1 == x {
+                    avg3(e[n - 1], e[n], e[n + 1])
+                } else {
+                    let k = n + x - 2 * y - 1
+                    avg3(e[k - 1], e[k], e[k + 1])
+                }
+            } else if mode == 7 {
+                // vertical left
+                let k = top + x + (y >> 1)
+                if (y & 1) == 0 { avg2(e[k], e[k + 1]) } else { avg3(e[k], e[k + 1], e[k + 2]) }
+            } else {
+                // horizontal up; left sample i is at e[n - 1 - i]
+                let z = x + 2 * y
+                if z > 2 * n - 3 {
+                    e[0]
+                } else if z == 2 * n - 3 {
+                    avg3(e[1], e[0], e[0])
+                } else {
+                    let i = y + (x >> 1)
+                    if (z & 1) == 0 {
+                        avg2(e[n - 1 - i], e[n - 2 - i])
+                    } else {
+                        avg3(e[n - 1 - i], e[n - 2 - i], e[n - 3 - i])
+                    }
+                }
+            }
+            plane[row + x] = v
+        }
+    }
+}
+
+/// Plane prediction of a 16x16 luma or 8x8 chroma block (8.3.3.4, 8.3.4.4).
+@overflow(wrap) priv fn predict_plane(mut plane: [u8], at: u64, stride: u64, size: u64) {
+    let half = size / 2
+    let up = at - stride
+    let h: i32 = 0
+    let v: i32 = 0
+    for i in 0..half {
+        // the sample before position 0 is the corner
+        h += (i.to_i32() + 1) * (plane[up + half + i].to_i32() - plane[up + half - 2 - i].to_i32())
+        let below = plane[at + (half + i) * stride - 1].to_i32()
+        let above = plane[up + (half - 1 - i) * stride - 1].to_i32()
+        v += (i.to_i32() + 1) * (below - above)
+    }
+    let a = 16 * (plane[at + (size - 1) * stride - 1].to_i32() + plane[up + size - 1].to_i32())
+    let scale: i32 = if size == 16 { 5 } else { 34 }
+    let b = (scale * h + 32) >> 6
+    let c = (scale * v + 32) >> 6
+    let mid = half.to_i32() - 1
+    for y in 0..size {
+        let row = at + y * stride
+        let start = a + c * (y.to_i32() - mid) - b * mid + 16
+        for x in 0..size {
+            plane[row + x] = clip_pixel((start + b * x.to_i32()) >> 5)
+        }
+    }
+}
+
+/// Intra_16x16 prediction: 0 vertical, 1 horizontal, 2 DC, 3 plane.
+@overflow(wrap) priv fn predict16(mut plane: [u8], at: u64, stride: u64, mode: u64, avail: u32) {
+    let left = avail & AVAIL_LEFT != 0
+    let up = avail & AVAIL_UP != 0
+    if mode == 0 && up {
+        for y in 0..16 {
+            let row = at + y * stride
+            for x in 0..16 { plane[row + x] = plane[at - stride + x] }
+        }
+    } else if mode == 1 && left {
+        for y in 0..16 {
+            let row = at + y * stride
+            let v = plane[row - 1]
+            for x in 0..16 { plane[row + x] = v }
+        }
+    } else if mode == 3 && left && up && avail & AVAIL_CORNER != 0 {
+        predict_plane(mut plane, at, stride, 16)
+    } else {
+        let sum_left: u32 = 0
+        let sum_up: u32 = 0
+        if left {
+            for i in 0..16 { sum_left += plane[at + i * stride - 1].to_u32() }
+        }
+        if up {
+            for i in 0..16 { sum_up += plane[at - stride + i].to_u32() }
+        }
+        let dc: u32 = if left && up {
+            (sum_left + sum_up + 16) >> 5
+        } else if left {
+            (sum_left + 8) >> 4
+        } else if up {
+            (sum_up + 8) >> 4
+        } else {
+            128
+        }
+        fill_block(mut plane, at, stride, 16, 16, dc.to_u8())
+    }
+}
+
+/// Chroma prediction of one 8x8 component: 0 DC, 1 horizontal, 2 vertical, 3 plane.
+@overflow(wrap) priv fn predict_chroma(mut plane: [u8], at: u64, stride: u64, mode: u64, avail: u32) {
+    let left = avail & AVAIL_LEFT != 0
+    let up = avail & AVAIL_UP != 0
+    if mode == 2 && up {
+        for y in 0..8 {
+            let row = at + y * stride
+            for x in 0..8 { plane[row + x] = plane[at - stride + x] }
+        }
+    } else if mode == 1 && left {
+        for y in 0..8 {
+            let row = at + y * stride
+            let v = plane[row - 1]
+            for x in 0..8 { plane[row + x] = v }
+        }
+    } else if mode == 3 && left && up && avail & AVAIL_CORNER != 0 {
+        predict_plane(mut plane, at, stride, 8)
+    } else {
+        for q in 0..4 {
+            let x0 = (q & 1) * 4
+            let y0 = (q >> 1) * 4
+            let sum_left: u32 = 0
+            let sum_up: u32 = 0
+            if left {
+                for i in 0..4 { sum_left += plane[at + (y0 + i) * stride - 1].to_u32() }
+            }
+            if up {
+                for i in 0..4 { sum_up += plane[at - stride + x0 + i].to_u32() }
+            }
+            // the off-diagonal quadrants prefer the edge they touch
+            let dc: u32 = if (q == 0 || q == 3) && left && up {
+                (sum_left + sum_up + 4) >> 3
+            } else if (q == 1 && up) || (q != 1 && q != 2 && up && !left) || (q == 2 && up && !left) {
+                (sum_up + 2) >> 2
+            } else if left {
+                (sum_left + 2) >> 2
+            } else if up {
+                (sum_up + 2) >> 2
+            } else {
+                128
+            }
+            fill_block(mut plane, at + y0 * stride + x0, stride, 4, 4, dc.to_u8())
+        }
+    }
+}

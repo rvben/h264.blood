@@ -1,0 +1,206 @@
+/// Damaged input: cut, flipped, repeated and random bytes. The decoder may refuse a unit or give a
+/// wrong picture, but it must not trap, and every picture it reports must be readable.
+namespace h264
+
+/// Rejected input must carry a reason the application can report.
+priv fn check_refusal(e: Error) {
+    match e {
+        .Damaged { what } => assert !what.is_empty(),
+        .Unsupported { what } => assert !what.is_empty(),
+    }
+}
+
+priv struct Noise { state: u64 }
+
+/// A number below `bound` from a linear congruential generator with a fixed seed.
+@overflow(wrap) fn Noise.below(mut n: Noise, bound: u64) -> u64 {
+    n.state = n.state * 6364136223846793005 + 1442695040888963407
+    (n.state >> 33) % std.num.max(bound, 1)
+}
+
+/// A changed copy of `unit`. The first four bytes are the first length, and stay mostly intact so
+/// that the change reaches the parsers.
+fn damage(mut n: Noise, unit: [u8], mut out: Vec<u8>) {
+    out.clear()
+    for i in 0..unit.len() { out.push(unit[i]) }
+    if out.len() < 6 { return }
+    let kind = n.below(8)
+    if kind <= 2 {
+        // flip bits in a few bytes, mostly near the start where the headers are
+        for _i in 0..1 + n.below(4) {
+            let span = if n.below(2) == 0 { std.num.min(out.len(), 40) } else { out.len() }
+            let at = n.below(span)
+            out[at] = out[at] ^ (1u64 << n.below(8)).to_u8()
+        }
+    } else if kind == 3 {
+        // overwrite a run
+        let at = 4 + n.below(out.len() - 4)
+        let end = std.num.min(at + 1 + n.below(24), out.len())
+        let fill = n.below(3)
+        for i in at..end { out[i] = if fill == 0 { 0u8 } else if fill == 1 { 255u8 } else { n.below(256).to_u8() } }
+    } else if kind == 4 {
+        // cut the end off, and keep the length true so that the parsers see a short unit
+        let keep = 5 + n.below(out.len() - 5)
+        out.clear()
+        for i in 0..keep { out.push(unit[i]) }
+        if n.below(4) != 0 && unit_count(unit) == 1 { set_length(mut out, keep - 4) }
+    } else if kind == 5 {
+        // repeat a part
+        let at = n.below(out.len())
+        let end = std.num.min(at + 1 + n.below(64), out.len())
+        for i in at..end { out.push(out[i]) }
+    } else if kind == 6 {
+        // change the length or a byte near a header
+        let at = n.below(std.num.min(out.len(), 8))
+        out[at] = n.below(256).to_u8()
+    } else {
+        // keep the start and continue with noise
+        let at = 5 + n.below(out.len() - 5)
+        for i in at..out.len() { out[i] = n.below(256).to_u8() }
+    }
+}
+
+fn unit_count(unit: [u8]) -> u64 {
+    let at: u64 = 0
+    let count: u64 = 0
+    while at + 4 <= unit.len() {
+        let size = (unit[at].to_u64() << 24) | (unit[at + 1].to_u64() << 16) | (unit[at + 2].to_u64() << 8)
+            | unit[at + 3].to_u64()
+        at += 4 + size
+        count += 1
+    }
+    count
+}
+
+fn set_length(mut out: Vec<u8>, n: u64) {
+    out[0] = (n >> 24).to_u8()
+    out[1] = (n >> 16).to_u8()
+    out[2] = (n >> 8).to_u8()
+    out[3] = n.to_u8()
+}
+
+/// Reads the first and last sample of every row end of the newest picture.
+fn touch(d: Decoder) {
+    let w = d.width()
+    let h = d.height()
+    assert w > 0 && h > 0
+    assert d.y().len() >= (h - 1) * d.y_stride() + w
+    assert d.u().len() >= ((h + 1) / 2 - 1) * d.chroma_stride() + (w + 1) / 2
+    assert d.v().len() >= ((h + 1) / 2 - 1) * d.chroma_stride() + (w + 1) / 2
+}
+
+/// Decodes `variants` damaged copies of a clip and returns how many pictures and refusals came out.
+fn assault(units: Vec<Vec<u8>>, seed: u64, variants: u64) -> (u64, u64) {
+    let n = Noise { state: seed }
+    let changed: Vec<u8> = []
+    let pictures: u64 = 0
+    let refusals: u64 = 0
+    let d = Decoder.new()
+    for v in 0..variants {
+        // a fresh decoder now and then; otherwise damage meets the state that earlier damage left
+        if v % 3 == 0 {
+            d = Decoder.new()
+        } else {
+            d.reset()
+        }
+        d.set_skip_deblocking(n.below(8) == 0)
+        d.set_skip_non_reference(n.below(8) == 0)
+        // the parameter sets come with the first unit, so it is chosen more often than the rest
+        let first = if n.below(5) == 0 { 0u64 } else { n.below(units.len()) }
+        let second = n.below(units.len())
+        for k in 0..units.len() {
+            let hit = k == first || (k == second && n.below(2) == 0)
+            if n.below(40) == 0 { continue }
+            if hit { damage(mut n, units[k].view_of(), mut changed) }
+            try {
+                let ready = if hit { d.decode(changed.view_of())? } else { d.decode(units[k].view_of())? }
+                if ready {
+                    pictures += 1
+                    touch(d)
+                }
+            } catch {
+                e => {
+                    check_refusal(e)
+                    refusals += 1
+                }
+            }
+            // once the damage is behind, a few more units show what it left
+            if k > std.num.max(first, second) + 6 { break }
+        }
+    }
+    (pictures, refusals)
+}
+
+fn attack(name: str, seed: u64, variants: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let units = clip(name)?
+    let (pictures, refusals) = assault(units, seed, variants)
+    // both outcomes occur, so the damage reaches the parsers without stopping everything
+    assert pictures > 0
+    assert refusals > 0
+}
+
+test "damaged baseline streams never trap" {
+    provide { std.sys.Host } {
+        attack("baseline", 1, 600)?
+    }
+}
+
+test "damaged streams with B slices never trap" {
+    provide { std.sys.Host } {
+        attack("main_temporal", 2, 500)?
+        attack("high_cavlc", 3, 300)?
+    }
+}
+
+test "damaged High profile streams never trap" {
+    provide { std.sys.Host } {
+        attack("high", 4, 600)?
+    }
+}
+
+test "damaged reference management never traps" {
+    provide { std.sys.Host } {
+        attack("references", 5, 800)?
+        attack("gaps", 6, 600)?
+    }
+}
+
+test "damaged weighted prediction streams never trap" {
+    provide { std.sys.Host } {
+        attack("weights", 7, 300)?
+        attack("implicit", 8, 300)?
+    }
+}
+
+test "damaged I_PCM and camera streams never trap" {
+    provide { std.sys.Host } {
+        attack("pcm", 9, 300)?
+        attack("videotoolbox", 10, 60)?
+    }
+}
+
+test "random units never trap" {
+    let n = Noise { state: 11 }
+    let unit: Vec<u8> = []
+    let d = Decoder.new()
+    let refusals: u64 = 0
+    for _v in 0..4000 {
+        unit.clear()
+        let size = 1 + n.below(60)
+        unit.push(0u8)
+        unit.push(0u8)
+        unit.push(0u8)
+        unit.push(size.to_u8())
+        unit.push((n.below(4) * 32 + n.below(10)).to_u8())
+        for _i in 1..size { unit.push(n.below(256).to_u8()) }
+        try {
+            if d.decode(unit.view_of())? { touch(d) }
+        } catch {
+            e => {
+                check_refusal(e)
+                refusals += 1
+            }
+        }
+    }
+    assert refusals > 0
+}

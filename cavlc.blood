@@ -1,0 +1,276 @@
+// Context-adaptive variable length decoding of residual blocks (9.2).
+namespace h264
+
+// coeff_token code lengths and values, indexed by 4 * TotalCoeff + TrailingOnes (Table 9-5)
+priv const TOKEN_LEN0: [u8; 68] = [
+    1, 0, 0, 0, 6, 2, 0, 0, 8, 6, 3, 0, 9, 8, 7, 5, 10, 9, 8, 6, 11, 10, 9, 7, 13, 11, 10, 8,
+    13, 13, 11, 9, 13, 13, 13, 10, 14, 14, 13, 11, 14, 14, 14, 13, 15, 15, 14, 14, 15, 15, 15, 14,
+    16, 15, 15, 15, 16, 16, 16, 15, 16, 16, 16, 16, 16, 16, 16, 16,
+]
+priv const TOKEN_BITS0: [u8; 68] = [
+    1, 0, 0, 0, 5, 1, 0, 0, 7, 4, 1, 0, 7, 6, 5, 3, 7, 6, 5, 3, 7, 6, 5, 4, 15, 6, 5, 4,
+    11, 14, 5, 4, 8, 10, 13, 4, 15, 14, 9, 4, 11, 10, 13, 12, 15, 14, 9, 12, 11, 10, 13, 8,
+    15, 1, 9, 12, 11, 14, 13, 8, 7, 10, 9, 12, 4, 6, 5, 8,
+]
+priv const TOKEN_LEN1: [u8; 68] = [
+    2, 0, 0, 0, 6, 2, 0, 0, 6, 5, 3, 0, 7, 6, 6, 4, 8, 6, 6, 4, 8, 7, 7, 5, 9, 8, 8, 6,
+    11, 9, 9, 6, 11, 11, 11, 7, 12, 11, 11, 9, 12, 12, 12, 11, 12, 12, 12, 11, 13, 13, 13, 12,
+    13, 13, 13, 13, 13, 14, 13, 13, 14, 14, 14, 13, 14, 14, 14, 14,
+]
+priv const TOKEN_BITS1: [u8; 68] = [
+    3, 0, 0, 0, 11, 2, 0, 0, 7, 7, 3, 0, 7, 10, 9, 5, 7, 6, 5, 4, 4, 6, 5, 6, 7, 6, 5, 8,
+    15, 6, 5, 4, 11, 14, 13, 4, 15, 10, 9, 4, 11, 14, 13, 12, 8, 10, 9, 8, 15, 14, 13, 12,
+    11, 10, 9, 12, 7, 11, 6, 8, 9, 8, 10, 1, 7, 6, 5, 4,
+]
+priv const TOKEN_LEN2: [u8; 68] = [
+    4, 0, 0, 0, 6, 4, 0, 0, 6, 5, 4, 0, 6, 5, 5, 4, 7, 5, 5, 4, 7, 5, 5, 4, 7, 6, 6, 4,
+    7, 6, 6, 4, 8, 7, 7, 5, 8, 8, 7, 6, 9, 8, 8, 7, 9, 9, 8, 8, 9, 9, 9, 8, 10, 9, 9, 9,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+]
+priv const TOKEN_BITS2: [u8; 68] = [
+    15, 0, 0, 0, 15, 14, 0, 0, 11, 15, 13, 0, 8, 12, 14, 12, 15, 10, 11, 11, 11, 8, 9, 10,
+    9, 14, 13, 9, 8, 10, 9, 8, 15, 14, 13, 13, 11, 14, 10, 12, 15, 10, 13, 12, 11, 14, 9, 12,
+    8, 10, 13, 8, 13, 7, 9, 12, 9, 12, 11, 10, 5, 8, 7, 6, 1, 4, 3, 2,
+]
+priv const DC_TOKEN_LEN: [u8; 20] = [2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7]
+priv const DC_TOKEN_BITS: [u8; 20] = [1, 0, 0, 0, 7, 1, 0, 0, 4, 6, 1, 0, 3, 3, 2, 5, 2, 3, 2, 0]
+
+// total_zeros for TotalCoeff 1..15, rows of 16 (Tables 9-7 and 9-8)
+priv const ZEROS_LEN: [u8; 240] = [
+    1, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9,
+    3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6, 0,
+    4, 3, 3, 3, 4, 4, 3, 3, 4, 5, 5, 6, 5, 6, 0, 0,
+    5, 3, 4, 4, 3, 3, 3, 4, 3, 4, 5, 5, 5, 0, 0, 0,
+    4, 4, 4, 3, 3, 3, 3, 3, 4, 5, 4, 5, 0, 0, 0, 0,
+    6, 5, 3, 3, 3, 3, 3, 3, 4, 3, 6, 0, 0, 0, 0, 0,
+    6, 5, 3, 3, 3, 2, 3, 4, 3, 6, 0, 0, 0, 0, 0, 0,
+    6, 4, 5, 3, 2, 2, 3, 3, 6, 0, 0, 0, 0, 0, 0, 0,
+    6, 6, 4, 2, 2, 3, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0,
+    5, 5, 3, 2, 2, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 4, 3, 3, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 4, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+priv const ZEROS_BITS: [u8; 240] = [
+    1, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1,
+    7, 6, 5, 4, 3, 5, 4, 3, 2, 3, 2, 3, 2, 1, 0, 0,
+    5, 7, 6, 5, 4, 3, 4, 3, 2, 3, 2, 1, 1, 0, 0, 0,
+    3, 7, 5, 4, 6, 5, 4, 3, 3, 2, 2, 1, 0, 0, 0, 0,
+    5, 4, 3, 7, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0,
+    1, 1, 7, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0,
+    1, 1, 5, 4, 3, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 3, 3, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 1, 3, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 1, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+// chroma DC total_zeros, rows of 4 (Table 9-9a)
+priv const DC_ZEROS_LEN: [u8; 12] = [1, 2, 3, 3, 1, 2, 2, 0, 1, 1, 0, 0]
+priv const DC_ZEROS_BITS: [u8; 12] = [1, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0]
+// run_before for zerosLeft 1..6 and above, rows of 15 (Table 9-10)
+priv const RUN_LEN: [u8; 105] = [
+    1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+]
+priv const RUN_BITS: [u8; 105] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 2, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 0, 1, 3, 2, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0,
+    7, 6, 5, 4, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+]
+
+// A lookup table is indexed by the next 8 bits. An entry is `symbol << 5 | length`, or, with the top
+// bit set, the offset of a second table indexed by the following 8 bits. Length 0 marks no code.
+priv const ESCAPE: u16 = 32768
+
+/// Appends a lookup table for the codes and returns where it starts.
+@overflow(wrap) priv fn build_table(mut t: Vec<u16>, lens: [u8], codes: [u8]) -> u32 {
+    let base = t.len()
+    for _ in 0..256 { t.push(0) }
+    for sym in 0..lens.len() {
+        let len = lens[sym].to_u64()
+        if len == 0 { continue }
+        let code = codes[sym].to_u64()
+        let entry = (sym.to_u16() << 5) | len.to_u16()
+        if len <= 8 {
+            let first = code << (8 - len)
+            for k in 0..(1u64 << (8 - len)) {
+                t[base + first + k] = entry
+            }
+        } else {
+            let prefix = code >> (len - 8)
+            if t[base + prefix] & ESCAPE == 0 {
+                let sub = t.len()
+                for _ in 0..256 { t.push(0) }
+                t[base + prefix] = ESCAPE | (sub - base).to_u16()
+            }
+            let sub = base + (t[base + prefix] & 32767).to_u64()
+            let low = (code << (16 - len)) & 255
+            for k in 0..(1u64 << (16 - len)) {
+                t[sub + low + k] = entry
+            }
+        }
+    }
+    base.to_u32()
+}
+
+/// All CAVLC lookup tables.
+struct Vlc {
+    t: Vec<u16>,
+    token: [u32; 3],
+    dc_token: u32,
+    zeros: [u32; 15],
+    dc_zeros: [u32; 3],
+    run: [u32; 7],
+}
+
+fn Vlc.new() -> Vlc {
+    let t: Vec<u16> = []
+    let token: [u32; 3] = [0u32; 3]
+    token[0] = build_table(mut t, TOKEN_LEN0, TOKEN_BITS0)
+    token[1] = build_table(mut t, TOKEN_LEN1, TOKEN_BITS1)
+    token[2] = build_table(mut t, TOKEN_LEN2, TOKEN_BITS2)
+    let dc_token = build_table(mut t, DC_TOKEN_LEN, DC_TOKEN_BITS)
+    let zeros: [u32; 15] = [0u32; 15]
+    for i in 0..15 {
+        zeros[i] = build_table(mut t, ZEROS_LEN[i * 16..i * 16 + 16], ZEROS_BITS[i * 16..i * 16 + 16])
+    }
+    let dc_zeros: [u32; 3] = [0u32; 3]
+    for i in 0..3 {
+        dc_zeros[i] = build_table(mut t, DC_ZEROS_LEN[i * 4..i * 4 + 4], DC_ZEROS_BITS[i * 4..i * 4 + 4])
+    }
+    let run: [u32; 7] = [0u32; 7]
+    for i in 0..7 {
+        run[i] = build_table(mut t, RUN_LEN[i * 15..i * 15 + 15], RUN_BITS[i * 15..i * 15 + 15])
+    }
+    Vlc { t, token, dc_token, zeros, dc_zeros, run }
+}
+
+/// Reads one code of the table at `base`. A bit pattern without a code sets `b.bad`.
+@inline @overflow(wrap) fn Bits.code(mut b: Bits, t: [u16], base: u32) -> u64 {
+    let p = b.peek32()
+    let at = base.to_u64()
+    let e = t[at + (p >> 24)]
+    if e & ESCAPE != 0 { e = t[at + (e & 32767).to_u64() + ((p >> 16) & 255)] }
+    let len = (e & 31).to_u64()
+    if len == 0 { b.bad = true }
+    b.skip(len)
+    (e >> 5).to_u64()
+}
+
+/// The nonzero coefficients of one block: `level[i]` sits at scan position `pos[i]`.
+struct Coeffs {
+    n: u64,
+    pos: [u8; 64],
+    level: [i32; 64],
+}
+
+fn Coeffs.new() -> Coeffs { Coeffs { n: 0, pos: [0u8; 64], level: [0i32; 64] } }
+
+/// Decodes residual_block_cavlc() of at most `max` coefficients into `out` and returns TotalCoeff.
+/// `nc` selects the coeff_token table; -1 is chroma DC.
+@overflow(wrap) priv fn residual_cavlc(mut b: Bits, v: Vlc, nc: i32, max: u64, mut out: Coeffs) -> u64 {
+    out.n = 0
+    let total: u64 = 0
+    let ones: u64 = 0
+    if nc >= 8 {
+        let code = b.u(6)
+        if code != 3 {
+            total = (code >> 2) + 1
+            ones = code & 3
+        }
+    } else {
+        let base = if nc < 0 {
+            v.dc_token
+        } else if nc < 2 {
+            v.token[0]
+        } else if nc < 4 {
+            v.token[1]
+        } else {
+            v.token[2]
+        }
+        let sym = b.code(v.t, base)
+        total = sym >> 2
+        ones = sym & 3
+    }
+    if total == 0 { return 0 }
+    if total > max || ones > total {
+        b.bad = true
+        return 0
+    }
+    // levels, highest frequency first
+    for i in 0..ones {
+        out.level[i & 63] = if b.flag() { -1 } else { 1 }
+    }
+    let suffix_length: u64 = if total > 10 && ones < 3 { 1 } else { 0 }
+    for i in ones..total {
+        let prefix = std.u64.leading_zeros(b.peek32()) - 32
+        if prefix > 20 {
+            b.bad = true
+            return 0
+        }
+        b.skip(prefix + 1)
+        let code = std.num.min(prefix, 15) << suffix_length
+        let size = if prefix == 14 && suffix_length == 0 {
+            4u64
+        } else if prefix >= 15 {
+            prefix - 3
+        } else {
+            suffix_length
+        }
+        code += b.u(size)
+        if prefix >= 15 && suffix_length == 0 { code += 15 }
+        if prefix >= 16 { code += (1u64 << (prefix - 3)) - 4096 }
+        if i == ones && ones < 3 { code += 2 }
+        let level = if code & 1 == 0 { ((code + 2) >> 1).to_i32() } else { 0 - ((code + 1) >> 1).to_i32() }
+        out.level[i & 63] = level
+        if suffix_length == 0 { suffix_length = 1 }
+        let mag = if level < 0 { 0 - level } else { level }
+        if suffix_length < 6 && mag > (3i32 << (suffix_length - 1).to_i32()) { suffix_length += 1 }
+    }
+    let zeros: u64 = 0
+    if total < max {
+        zeros = if nc < 0 {
+            b.code(v.t, v.dc_zeros[(total - 1) % 3])
+        } else {
+            b.code(v.t, v.zeros[(total - 1) % 15])
+        }
+        if total + zeros > max {
+            b.bad = true
+            return 0
+        }
+    }
+    // runs, turned into positions from the highest down
+    let at = total + zeros - 1
+    let left = zeros
+    for i in 0..total {
+        out.pos[i & 63] = at.to_u8()
+        if i + 1 == total { break }
+        let run: u64 = 0
+        if left > 0 {
+            run = b.code(v.t, v.run[std.num.min(left, 7) - 1])
+            if run > left {
+                b.bad = true
+                return 0
+            }
+            left -= run
+        }
+        at -= run + 1
+    }
+    out.n = total
+    total
+}

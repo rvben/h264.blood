@@ -1,0 +1,278 @@
+// Motion vector prediction (8.4.1): the neighbourhood caches, median and directional prediction,
+// skipped and direct macroblocks.
+namespace h264
+
+/// Fills the caches with the motion of the blocks around the macroblock, and marks its own blocks
+/// as not yet decoded.
+@overflow(wrap) priv fn load_motion(mut mb: Mb, cur: Picture, info: [MbInfo], mbw: u64, lists: u64, cabac: bool) {
+    let w4 = mbw * 4
+    let x0 = mb.x * 4
+    let y0 = mb.y * 4
+    let base = y0 * w4 + x0
+    for l in 0..lists {
+        mb.refs[l] = [-2i8; 40]
+        mb.mv[l] = [ZERO_MV; 40]
+        if mb.b != NONE {
+            let from = base - w4
+            for i in 0..4 {
+                let k = at40(i, 0) - 8
+                mb.refs[l][k] = if l == 0 { cur.ref0[from + i] } else { cur.ref1[from + i] }
+                mb.mv[l][k] = if l == 0 { cur.mv0[from + i] } else { cur.mv1[from + i] }
+            }
+        }
+        if mb.a != NONE {
+            for i in 0..4 {
+                let from = base + i * w4 - 1
+                let k = at40(0, i) - 1
+                mb.refs[l][k] = if l == 0 { cur.ref0[from] } else { cur.ref1[from] }
+                mb.mv[l][k] = if l == 0 { cur.mv0[from] } else { cur.mv1[from] }
+            }
+        }
+        if mb.c != NONE {
+            let from = base - w4 + 4
+            let k = at40(3, 0) - 7
+            mb.refs[l][k] = if l == 0 { cur.ref0[from] } else { cur.ref1[from] }
+            mb.mv[l][k] = if l == 0 { cur.mv0[from] } else { cur.mv1[from] }
+        }
+        if mb.d != NONE {
+            let from = base - w4 - 1
+            let k = at40(0, 0) - 9
+            mb.refs[l][k] = if l == 0 { cur.ref0[from] } else { cur.ref1[from] }
+            mb.mv[l][k] = if l == 0 { cur.mv0[from] } else { cur.mv1[from] }
+        }
+    }
+    mb.direct = [0u8; 40]
+    if !cabac { return }
+    for l in 0..lists {
+        mb.mvd_abs[l] = [[0u8; 2]; 40]
+        if mb.a != NONE {
+            for i in 0..4 {
+                let k = at40(0, i) - 1
+                mb.mvd_abs[l][k][0] = info[mb.a].mvd_r[l * 8 + 2 * i]
+                mb.mvd_abs[l][k][1] = info[mb.a].mvd_r[l * 8 + 2 * i + 1]
+            }
+        }
+        if mb.b != NONE {
+            for i in 0..4 {
+                let k = at40(i, 0) - 8
+                mb.mvd_abs[l][k][0] = info[mb.b].mvd_b[l * 8 + 2 * i]
+                mb.mvd_abs[l][k][1] = info[mb.b].mvd_b[l * 8 + 2 * i + 1]
+            }
+        }
+    }
+    if mb.a != NONE {
+        let bits = info[mb.a].direct
+        for i in 0..4 { mb.direct[at40(0, i) - 1] = (bits >> (1 + (i >> 1) * 2).to_u8()) & 1 }
+    }
+    if mb.b != NONE {
+        let bits = info[mb.b].direct
+        for i in 0..4 { mb.direct[at40(i, 0) - 8] = (bits >> (2 + (i >> 1)).to_u8()) & 1 }
+    }
+}
+
+/// Marks the sixteen blocks of the macroblock as not yet decoded.
+@overflow(wrap) priv fn clear_own_refs(mut mb: Mb, lists: u64) {
+    for l in 0..lists {
+        for y in 0..4 {
+            for x in 0..4 { mb.refs[l][at40(x, y)] = -2i8 }
+        }
+    }
+}
+
+@overflow(wrap) priv fn fill_motion(mut mb: Mb, l: u64, at: u64, w: u64, h: u64, r: i8, mv: Mv) {
+    for y in 0..h {
+        for x in 0..w {
+            let k = (at + y * 8 + x) % 40
+            mb.refs[l][k] = r
+            mb.mv[l][k] = mv
+        }
+    }
+}
+
+@inline priv fn median(a: i16, b: i16, c: i16) -> i16 {
+    let lo = std.num.min(a, b)
+    let hi = std.num.max(a, b)
+    std.num.max(lo, std.num.min(hi, c))
+}
+
+priv const PREDICT_MEDIAN: u64 = 0
+priv const PREDICT_LEFT: u64 = 1
+priv const PREDICT_UP: u64 = 2
+priv const PREDICT_DIAGONAL: u64 = 3
+
+/// mvpLX of the partition of width `w` blocks whose first block is `at` (8.4.1.3).
+@overflow(wrap) priv fn predict_mv(mb: Mb, l: u64, at: u64, w: u64, r: i8, rule: u64) -> Mv {
+    let ra = mb.refs[l][at - 1]
+    let a = mb.mv[l][at - 1]
+    let rb = mb.refs[l][at - 8]
+    let b = mb.mv[l][at - 8]
+    let kc = at - 8 + w
+    let rc = mb.refs[l][kc]
+    let c = mb.mv[l][kc]
+    if rc == -2 {
+        rc = mb.refs[l][at - 9]
+        c = mb.mv[l][at - 9]
+    }
+    if rule == PREDICT_UP && rb == r { return b }
+    if rule == PREDICT_LEFT && ra == r { return a }
+    if rule == PREDICT_DIAGONAL && rc == r { return c }
+    if rb == -2 && rc == -2 && ra != -2 { return a }
+    let matches: u64 = (if ra == r { 1u64 } else { 0u64 }) + (if rb == r { 1u64 } else { 0u64 })
+        + (if rc == r { 1u64 } else { 0u64 })
+    if matches == 1 {
+        if ra == r { return a }
+        if rb == r { return b }
+        return c
+    }
+    Mv { x: median(a.x, b.x, c.x), y: median(a.y, b.y, c.y) }
+}
+
+/// The motion of a P_Skip macroblock (8.4.1.1).
+priv fn predict_skip(mut mb: Mb) {
+    let at = at40(0, 0)
+    let ra = mb.refs[0][at - 1]
+    let rb = mb.refs[0][at - 8]
+    let mv = if ra == -2 || rb == -2 || (ra == 0 && mb.mv[0][at - 1] == ZERO_MV)
+        || (rb == 0 && mb.mv[0][at - 8] == ZERO_MV) {
+        ZERO_MV
+    } else {
+        predict_mv(mb, 0, at, 4, 0i8, PREDICT_MEDIAN)
+    }
+    fill_motion(mut mb, 0, at, 4, 4, 0i8, mv)
+}
+
+/// The reference indices and vectors that spatial direct mode shares between all blocks.
+@derive(Copy) struct Spatial {
+    refs: [i8; 2],
+    mv: [Mv; 2],
+}
+
+priv fn min_positive(x: i8, y: i8) -> i8 {
+    if x >= 0 && y >= 0 { std.num.min(x, y) } else { std.num.max(x, y) }
+}
+
+priv fn spatial_direct(mb: Mb) -> Spatial {
+    let s = Spatial { refs: [-1i8; 2], mv: [ZERO_MV; 2] }
+    let at = at40(0, 0)
+    for l in 0..2 {
+        let rc = mb.refs[l][at - 4]
+        if rc == -2 { rc = mb.refs[l][at - 9] }
+        let r = min_positive(mb.refs[l][at - 1], min_positive(mb.refs[l][at - 8], rc))
+        s.refs[l] = if r < 0 { -1i8 } else { r }
+    }
+    if s.refs[0] < 0 && s.refs[1] < 0 {
+        s.refs = [0i8; 2]
+        return s
+    }
+    for l in 0..2 {
+        if s.refs[l] >= 0 { s.mv[l] = predict_mv(mb, l, at, 4, s.refs[l], PREDICT_MEDIAN) }
+    }
+    s
+}
+
+/// The co-located vector of one block: its reference index (-1 when the block is intra), the picture
+/// it referred to and the vector.
+@derive(Copy) struct Colocated {
+    r: i8,
+    rid: u32,
+    mv: Mv,
+}
+
+priv fn colocated(col: Picture, k: u64) -> Colocated {
+    if col.ref0[k] >= 0 { return Colocated { r: col.ref0[k], rid: col.rid0[k], mv: col.mv0[k] } }
+    if col.ref1[k] >= 0 { return Colocated { r: col.ref1[k], rid: col.rid1[k], mv: col.mv1[k] } }
+    Colocated { r: -1i8, rid: 0, mv: ZERO_MV }
+}
+
+/// Derives the motion of the direct predicted 8x8 block `i8` from the co-located picture (8.4.1.2)
+/// into the caches.
+@overflow(wrap) priv fn direct_8x8(mut mb: Mb, s: Slice, col: Picture, spatial: Spatial, i8: u64) {
+    let w4 = s.mbw * 4
+    let x8 = i8 & 1
+    let y8 = i8 >> 1
+    let long_col = s.lists[1][0].long
+    for j in 0..4 {
+        let x = x8 * 2 + (j & 1)
+        let y = y8 * 2 + (j >> 1)
+        // with inference the outer corner block stands for the whole 8x8
+        let cx = if s.sps.direct_8x8_inference { x8 * 3 } else { x }
+        let cy = if s.sps.direct_8x8_inference { y8 * 3 } else { y }
+        let c = colocated(col, (mb.y * 4 + cy) * w4 + mb.x * 4 + cx)
+        let at = at40(x, y)
+        if s.head.spatial_direct {
+            let still = !long_col && c.r == 0 && c.mv.x >= -1 && c.mv.x <= 1 && c.mv.y >= -1 && c.mv.y <= 1
+            for l in 0..2 {
+                let r = spatial.refs[l]
+                let mv = if r < 0 || (r == 0 && still) { ZERO_MV } else { spatial.mv[l] }
+                mb.refs[l][at] = r
+                mb.mv[l][at] = mv
+            }
+        } else {
+            let r: u64 = 0
+            if c.r >= 0 {
+                for i in 0..s.head.num_ref[0] {
+                    if s.lists[0][i % 16].id == c.rid {
+                        r = i
+                        break
+                    }
+                }
+            }
+            let scale = s.dist_scale[r % 16]
+            let m0 = Mv {
+                x: ((scale * c.mv.x.to_i32() + 128) >> 8).to_i16(),
+                y: ((scale * c.mv.y.to_i32() + 128) >> 8).to_i16(),
+            }
+            mb.refs[0][at] = r.to_i8()
+            mb.mv[0][at] = m0
+            mb.refs[1][at] = 0i8
+            mb.mv[1][at] = Mv { x: m0.x - c.mv.x, y: m0.y - c.mv.y }
+        }
+    }
+}
+
+/// Writes one row of four blocks of one reference list into the picture.
+@overflow(wrap) priv fn store_row(refs: [i8], mvs: [Mv], list: [RefEntry; 16], mut out_ref: [i8], mut out_mv: [Mv],
+    mut out_id: [u32]) {
+    let n = std.num.min(std.num.min(refs.len(), mvs.len()), std.num.min(out_ref.len(), out_mv.len()))
+    for x in 0..std.num.min(n, out_id.len()) {
+        let r = refs[x]
+        out_ref[x] = r
+        if r >= 0 {
+            out_mv[x] = mvs[x]
+            out_id[x] = list[r.to_u64() % 16].id
+        } else {
+            out_mv[x] = ZERO_MV
+            out_id[x] = 0
+        }
+    }
+}
+
+priv fn clear_row(mut out_ref: [i8], mut out_mv: [Mv], mut out_id: [u32]) {
+    for x in 0..out_ref.len() { out_ref[x] = -1i8 }
+    for x in 0..out_mv.len() { out_mv[x] = ZERO_MV }
+    for x in 0..out_id.len() { out_id[x] = 0 }
+}
+
+/// Writes the motion of the decoded macroblock into the picture. An intra macroblock has none.
+@overflow(wrap) priv fn store_motion(mb: Mb, s: Slice, mut cur: Picture) {
+    let w4 = s.mbw * 4
+    let base = mb.y * 4 * w4 + mb.x * 4
+    let intra = mb.flags & F_INTRA != 0
+    let lists: u64 = if intra { 0 } else if s.head.kind == SLICE_B { 2 } else { 1 }
+    for y in 0..4 {
+        let to = base + y * w4
+        let k = at40(0, y)
+        if lists >= 1 {
+            store_row(mb.refs[0][k..k + 4], mb.mv[0][k..k + 4], s.lists[0], mut cur.ref0[to..to + 4],
+                mut cur.mv0[to..to + 4], mut cur.rid0[to..to + 4])
+        } else {
+            clear_row(mut cur.ref0[to..to + 4], mut cur.mv0[to..to + 4], mut cur.rid0[to..to + 4])
+        }
+        if lists == 2 {
+            store_row(mb.refs[1][k..k + 4], mb.mv[1][k..k + 4], s.lists[1], mut cur.ref1[to..to + 4],
+                mut cur.mv1[to..to + 4], mut cur.rid1[to..to + 4])
+        } else {
+            clear_row(mut cur.ref1[to..to + 4], mut cur.mv1[to..to + 4], mut cur.rid1[to..to + 4])
+        }
+    }
+}

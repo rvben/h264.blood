@@ -1,0 +1,206 @@
+/// Behaviour of the decoder's interface: starting, stopping and starting again, the options that
+/// leave work out, and the streams it refuses. The expected pictures are the ffmpeg hashes.
+namespace h264
+
+/// Decodes units `from..units.len()`, taking the hash of every picture.
+fn hashes_of(mut d: Decoder, units: Vec<Vec<u8>>, from: u64, mut out: Vec<u64>) fails { Error } {
+    for k in from..units.len() {
+        if d.decode(units[k].view_of())? { out.push(picture_hash(d)) }
+    }
+}
+
+fn contains(list: [u64], value: u64) -> bool {
+    for i in 0..list.len() {
+        if list[i] == value { return true }
+    }
+    false
+}
+
+/// The NAL units of an access unit, without their lengths.
+fn nals(unit: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 4 <= unit.len() {
+        let size = (unit[at].to_u64() << 24) | (unit[at + 1].to_u64() << 16) | (unit[at + 2].to_u64() << 8)
+            | unit[at + 3].to_u64()
+        at += 4
+        let nal: Vec<u8> = []
+        for i in at..at + size { nal.push(unit[i]) }
+        out.push(nal)
+        at += size
+    }
+    out
+}
+
+test "decoding starts at an IDR picture, also after a reset" {
+    provide { std.sys.Host } {
+        let units = clip("sequences")?
+        let d = Decoder.new()
+        assert d.width() == 0 && d.height() == 0 && d.y().len() == 0
+        try {
+            // without its IDR picture the first group gives nothing; the second group starts at unit 5
+            let got: Vec<u64> = []
+            hashes_of(mut d, units, 1, mut got)?
+            assert got.len() == 10
+            for i in 0..10 { assert got[i] == SEQUENCES[5 + i] }
+            d.reset()
+            got.clear()
+            hashes_of(mut d, units, 0, mut got)?
+            assert got.len() == 15
+            for i in 0..15 { assert got[i] == SEQUENCES[i] }
+            d.reset()
+            assert d.width() == 0
+            let later: Vec<u64> = []
+            hashes_of(mut d, units, 7, mut later)?
+            assert later.len() == 5
+            for i in 0..5 { assert later[i] == SEQUENCES[10 + i] }
+        } catch {
+            _e => assert false
+        }
+    }
+}
+
+test "after an error the decoder waits for the next IDR picture" {
+    provide { std.sys.Host } {
+        let units = clip("sequences")?
+        let d = Decoder.new()
+        try {
+            for k in 0..3 { assert d.decode(units[k].view_of())? }
+        } catch {
+            _e => assert false
+        }
+        let cut = units[3].view_of()
+        let refused = false
+        try {
+            let _ = d.decode(cut[0..cut.len() / 2])?
+        } catch {
+            e => match e {
+                .Damaged { what } => refused = !what.is_empty(),
+                .Unsupported { what: _ } => assert false,
+            }
+        }
+        assert refused
+        try {
+            let got: Vec<u64> = []
+            hashes_of(mut d, units, 4, mut got)?
+            assert got.len() == 10
+            for i in 0..10 { assert got[i] == SEQUENCES[5 + i] }
+        } catch {
+            _e => assert false
+        }
+    }
+}
+
+test "parameter sets given out of band are used" {
+    provide { std.sys.Host } {
+        let units = clip("sequences")?
+        let first = nals(units[0].view_of())
+        let sps: Vec<u8> = []
+        let pps: Vec<u8> = []
+        let rest: Vec<u8> = []
+        for k in 0..first.len() {
+            let kind = first[k][0] & 31
+            if kind == 7 {
+                for i in 0..first[k].len() { sps.push(first[k][i]) }
+            } else if kind == 8 {
+                for i in 0..first[k].len() { pps.push(first[k][i]) }
+            } else {
+                push_unit(mut rest, first[k].view_of(), 0, first[k].len())
+            }
+        }
+        let d = Decoder.new()
+        try {
+            d.configure(sps.view_of(), pps.view_of())?
+            assert d.decode(rest.view_of())?
+            assert picture_hash(d) == SEQUENCES[0]
+        } catch {
+            _e => assert false
+        }
+    }
+}
+
+test "a recovery point starts decoding, and its pictures are exact once it is complete" {
+    provide { std.sys.Host } {
+        let units = clip("refresh")?
+        // the stream from the second recovery point after the start; its parameter sets come with it
+        let d = Decoder.new()
+        let start: u64 = 0
+        let seen: u64 = 0
+        for k in 1..units.len() {
+            let parts = nals(units[k].view_of())
+            let marked = false
+            for i in 0..parts.len() {
+                if parts[i][0] & 31 == 6 { marked = true }
+            }
+            if marked {
+                seen += 1
+                start = k
+                if seen == 2 { break }
+            }
+        }
+        assert start > 0
+        try {
+            let got: Vec<u64> = []
+            hashes_of(mut d, units, start, mut got)?
+            assert got.len() > 0 && got.len() < units.len() - start
+            let skipped = units.len() - got.len()
+            for i in 0..got.len() { assert got[i] == REFRESH[skipped + i] }
+        } catch {
+            _e => assert false
+        }
+    }
+}
+
+test "pictures that nothing refers to can be left out" {
+    provide { std.sys.Host } {
+        let units = clip("main_temporal")?
+        let d = Decoder.new()
+        d.set_skip_non_reference(true)
+        try {
+            let got: Vec<u64> = []
+            hashes_of(mut d, units, 0, mut got)?
+            assert got.len() > 0 && got.len() < MAIN_TEMPORAL.len()
+            for i in 0..got.len() { assert contains(MAIN_TEMPORAL, got[i]) }
+        } catch {
+            _e => assert false
+        }
+    }
+}
+
+test "deblocking can be left out" {
+    provide { std.sys.Host } {
+        let units = clip("baseline")?
+        let d = Decoder.new()
+        d.set_skip_deblocking(true)
+        try {
+            let got: Vec<u64> = []
+            hashes_of(mut d, units, 0, mut got)?
+            assert got.len() == BASELINE.len()
+            assert got[0] != BASELINE[0]
+        } catch {
+            _e => assert false
+        }
+    }
+}
+
+fn refused_as_unsupported(sps: [u8]) -> bool {
+    let d = Decoder.new()
+    let pps: [u8; 3] = [0x68u8, 0xceu8, 0x38u8]
+    try {
+        d.configure(sps, pps)?
+        return false
+    } catch {
+        e => match e {
+            .Unsupported { what: _ } => true,
+            .Damaged { what: _ } => false,
+        }
+    }
+}
+
+test "interlaced and 10 bit streams are refused by name" {
+    // Main profile 64x64 with frame_mbs_only 0 and MBAFF, and High 10 with a bit depth of 10
+    let interlaced: [u8; 7] = [0x67u8, 0x4du8, 0x00u8, 0x1eu8, 0xdau8, 0x11u8, 0x32u8]
+    let ten_bit: [u8; 6] = [0x67u8, 0x6eu8, 0x00u8, 0x1eu8, 0xa6u8, 0xc8u8]
+    assert refused_as_unsupported(interlaced)
+    assert refused_as_unsupported(ten_bit)
+}

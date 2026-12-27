@@ -1,0 +1,329 @@
+// Inter sample prediction (8.4.2): quarter sample luma and eighth sample chroma interpolation into
+// 16 byte wide prediction blocks, and the default and weighted ways of writing them to a picture.
+namespace h264
+
+priv const EDGE_STRIDE: u64 = 24
+
+/// Prediction blocks and interpolation scratch. Blocks have a stride of 16.
+struct Mc {
+    p0: [u8; 256],
+    p1: [u8; 256],
+    // a reference block with the samples outside the picture filled in
+    edge: [u8; 512],
+    // horizontally filtered rows for the centre positions
+    mid: [i16; 336],
+}
+
+fn Mc.new() -> Mc { Mc { p0: [0u8; 256], p1: [0u8; 256], edge: [0u8; 512], mid: [0i16; 336] } }
+
+@inline(always) priv fn wide(s: [u8], at: u64) -> simd<i16, 16> {
+    std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s, at))
+}
+
+/// The (1, -5, 20, 20, -5, 1) filter before rounding.
+@inline(always) @overflow(wrap) priv fn tap(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>,
+    e: simd<i16, 16>, f: simd<i16, 16>) -> simd<i16, 16> {
+    a + f - std.simd.i16x16.splat(5) * (b + e) + std.simd.i16x16.splat(20) * (c + d)
+}
+
+@inline(always) priv fn filter_across(s: [u8], at: u64) -> simd<i16, 16> {
+    tap(wide(s, at), wide(s, at + 1), wide(s, at + 2), wide(s, at + 3), wide(s, at + 4), wide(s, at + 5))
+}
+
+@inline(always) priv fn filter_down(s: [u8], at: u64, stride: u64) -> simd<i16, 16> {
+    tap(wide(s, at), wide(s, at + stride), wide(s, at + 2 * stride), wide(s, at + 3 * stride),
+        wide(s, at + 4 * stride), wide(s, at + 5 * stride))
+}
+
+/// Narrows sixteen values to bytes, clipping to 0..=255.
+@inline(always) priv fn pack(v: simd<i16, 16>) -> simd<u8, 16> {
+    let zero = std.simd.i16x16.splat(0)
+    let top = std.simd.i16x16.splat(255)
+    let low = std.simd.i16x16.select(v < zero, zero, v)
+    let clipped = std.simd.i16x16.select(low > top, top, low)
+    let bytes: [u8; 32] = [0u8; 32]
+    std.simd.i16x16.store(clipped, mut bytes, 0)
+    let even = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255])
+    let odd = std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14])
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), even)
+        | std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 16), odd)
+}
+
+@inline(always) @overflow(wrap) priv fn round5(v: simd<i16, 16>) -> simd<u8, 16> {
+    pack((v + std.simd.i16x16.splat(16)) >> std.simd.i16x16.splat(5))
+}
+
+/// (a + b + 1) >> 1 per byte.
+@inline(always) @overflow(wrap) priv fn rounded_average(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    (a | b) - ((a ^ b) >> std.simd.u8x16.splat(1))
+}
+
+/// Filters vertically across six horizontally filtered rows and rounds by ten bits: the centre
+/// sample j of 8.4.2.2.1, that is (x + 512) >> 10 for x = a - 5b + 20c with a, b and c the sums of
+/// the outer, middle and inner rows. x does not fit sixteen bits, so it is divided in steps, using
+/// x = (a - b) + 4 (c - b) + 16 c and that floors of nested integer divisions compose. The one sum
+/// that can leave the range saturates, and does so only where the result clips to 0 or 255 anyway.
+@inline(always) @overflow(wrap) priv fn centre(r0: simd<i16, 16>, r1: simd<i16, 16>, r2: simd<i16, 16>,
+    r3: simd<i16, 16>, r4: simd<i16, 16>, r5: simd<i16, 16>) -> simd<u8, 16> {
+    let a = r0 + r5
+    let b = r1 + r4
+    let c = r2 + r3
+    let two = std.simd.i16x16.splat(2)
+    let quarter = std.simd.i16x16.sat_add((a - b) >> two, c - b)
+    let v = (quarter >> two) + c + std.simd.i16x16.splat(32)
+    pack(v >> std.simd.i16x16.splat(6))
+}
+
+/// Copies the `ew` x `eh` block at (x, y) of a plane into `edge`, repeating the border samples for
+/// the positions outside.
+priv fn emulate(plane: [u8], pw: u64, ph: u64, x: i64, y: i64, ew: u64, eh: u64, mut edge: [u8]) {
+    let right = pw.to_i64() - 1
+    let bottom = ph.to_i64() - 1
+    for j in 0..eh {
+        let row = std.num.clamp(y + j.to_i64(), 0, bottom).to_u64() * pw
+        let to = j * EDGE_STRIDE
+        for i in 0..ew {
+            edge[to + i] = plane[row + std.num.clamp(x + i.to_i64(), 0, right).to_u64()]
+        }
+    }
+}
+
+/// Luma prediction from the 21 wide reference rows in `s`, which starts two samples left of and
+/// above the block; (fx, fy) is the quarter sample offset. Writes 16 columns of `h` rows.
+@overflow(wrap) priv fn interpolate(s: [u8], stride: u64, fx: u64, fy: u64, h: u64, mut mid: [i16], mut out: [u8]) {
+    if fx == 0 && fy == 0 {
+        for y in 0..h {
+            std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(s, (y + 2) * stride + 2), mut out, y * 16)
+        }
+    } else if fy == 0 {
+        for y in 0..h {
+            let at = (y + 2) * stride
+            let v = round5(filter_across(s, at))
+            if fx != 2 { v = rounded_average(v, std.simd.u8x16.load_slice(s, at + 2 + (fx >> 1))) }
+            std.simd.u8x16.store_slice(v, mut out, y * 16)
+        }
+    } else if fx == 0 {
+        let r0 = wide(s, 2)
+        let r1 = wide(s, stride + 2)
+        let r2 = wide(s, 2 * stride + 2)
+        let r3 = wide(s, 3 * stride + 2)
+        let r4 = wide(s, 4 * stride + 2)
+        for y in 0..h {
+            let r5 = wide(s, (y + 5) * stride + 2)
+            let v = round5(tap(r0, r1, r2, r3, r4, r5))
+            if fy != 2 { v = rounded_average(v, std.simd.u8x16.load_slice(s, (y + 2 + (fy >> 1)) * stride + 2)) }
+            std.simd.u8x16.store_slice(v, mut out, y * 16)
+            r0 = r1
+            r1 = r2
+            r2 = r3
+            r3 = r4
+            r4 = r5
+        }
+    } else if fx != 2 && fy != 2 {
+        for y in 0..h {
+            let across = round5(filter_across(s, (y + 2 + (fy >> 1)) * stride))
+            let down = round5(filter_down(s, y * stride + 2 + (fx >> 1), stride))
+            std.simd.u8x16.store_slice(rounded_average(across, down), mut out, y * 16)
+        }
+    } else {
+        for y in 0..h + 5 {
+            std.simd.i16x16.store_slice(filter_across(s, y * stride), mut mid, y * 16)
+        }
+        let r0 = std.simd.i16x16.load_slice(mid, 0)
+        let r1 = std.simd.i16x16.load_slice(mid, 16)
+        let r2 = std.simd.i16x16.load_slice(mid, 32)
+        let r3 = std.simd.i16x16.load_slice(mid, 48)
+        let r4 = std.simd.i16x16.load_slice(mid, 64)
+        for y in 0..h {
+            let r5 = std.simd.i16x16.load_slice(mid, (y + 5) * 16)
+            std.simd.u8x16.store_slice(centre(r0, r1, r2, r3, r4, r5), mut out, y * 16)
+            r0 = r1
+            r1 = r2
+            r2 = r3
+            r3 = r4
+            r4 = r5
+        }
+        if fy != 2 {
+            for y in 0..h {
+                let across = round5(std.simd.i16x16.load_slice(mid, (y + 2 + (fy >> 1)) * 16))
+                let j = std.simd.u8x16.load_slice(out, y * 16)
+                std.simd.u8x16.store_slice(rounded_average(across, j), mut out, y * 16)
+            }
+        } else if fx != 2 {
+            for y in 0..h {
+                let down = round5(filter_down(s, y * stride + 2 + (fx >> 1), stride))
+                let j = std.simd.u8x16.load_slice(out, y * 16)
+                std.simd.u8x16.store_slice(rounded_average(down, j), mut out, y * 16)
+            }
+        }
+    }
+}
+
+/// Predicts the luma of a block whose top left sample sits at (qx, qy) in quarter samples.
+priv fn predict_luma(plane: [u8], pw: u64, ph: u64, qx: i64, qy: i64, h: u64, mut edge: [u8], mut mid: [i16],
+    mut out: [u8]) {
+    // far outside the picture every position reads the same border samples
+    let x = std.num.clamp(qx >> 2, -64, pw.to_i64() + 64) - 2
+    let y = std.num.clamp(qy >> 2, -64, ph.to_i64() + 64) - 2
+    let fx = (qx & 3).to_u64()
+    let fy = (qy & 3).to_u64()
+    if x >= 0 && y >= 0 && x.to_u64() + 21 <= pw && y.to_u64() + h + 5 <= ph {
+        let from = y.to_u64() * pw + x.to_u64()
+        interpolate(plane[from..from + (h + 4) * pw + 21], pw, fx, fy, h, mut mid, mut out)
+    } else {
+        emulate(plane, pw, ph, x, y, 21, h + 5, mut edge)
+        interpolate(edge, EDGE_STRIDE, fx, fy, h, mut mid, mut out)
+    }
+}
+
+@overflow(wrap) priv fn bilinear(s: [u8], stride: u64, dx: u64, dy: u64, h: u64, mut out: [u8]) {
+    if dx == 0 && dy == 0 {
+        for y in 0..h { std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(s, y * stride), mut out, y * 16) }
+        return
+    }
+    let wa = std.simd.i16x16.splat(((8 - dx) * (8 - dy)).to_i16())
+    let wb = std.simd.i16x16.splat((dx * (8 - dy)).to_i16())
+    let wc = std.simd.i16x16.splat(((8 - dx) * dy).to_i16())
+    let wd = std.simd.i16x16.splat((dx * dy).to_i16())
+    let half = std.simd.i16x16.splat(32)
+    let six = std.simd.i16x16.splat(6)
+    let left = wide(s, 0)
+    let right = wide(s, 1)
+    for y in 0..h {
+        let at = (y + 1) * stride
+        let below_left = wide(s, at)
+        let below_right = wide(s, at + 1)
+        let v = wa * left + wb * right + wc * below_left + wd * below_right
+        std.simd.u8x16.store_slice(pack((v + half) >> six), mut out, y * 16)
+        left = below_left
+        right = below_right
+    }
+}
+
+/// Predicts one chroma component of a block of height `h` whose top left sample sits at (ex, ey) in
+/// eighth samples.
+priv fn predict_chroma_inter(plane: [u8], pw: u64, ph: u64, ex: i64, ey: i64, h: u64, mut edge: [u8],
+    mut out: [u8]) {
+    let x = std.num.clamp(ex >> 3, -32, pw.to_i64() + 32)
+    let y = std.num.clamp(ey >> 3, -32, ph.to_i64() + 32)
+    let dx = (ex & 7).to_u64()
+    let dy = (ey & 7).to_u64()
+    if x >= 0 && y >= 0 && x.to_u64() + 17 <= pw && y.to_u64() + h + 1 <= ph {
+        let from = y.to_u64() * pw + x.to_u64()
+        bilinear(plane[from..from + h * pw + 17], pw, dx, dy, h, mut out)
+    } else {
+        emulate(plane, pw, ph, x, y, 17, h + 1, mut edge)
+        bilinear(edge, EDGE_STRIDE, dx, dy, h, mut out)
+    }
+}
+
+/// Copies a `w` x `h` block, `w` being 2, 4, 8 or 16.
+@overflow(wrap) priv fn copy_block(mut dst: [u8], to: u64, dst_stride: u64, src: [u8], from: u64, src_stride: u64,
+    w: u64, h: u64) {
+    if w == 16 {
+        for y in 0..h {
+            let v = std.simd.u8x16.load_slice(src, from + y * src_stride)
+            std.simd.u8x16.store_slice(v, mut dst, to + y * dst_stride)
+        }
+    } else if w == 8 {
+        for y in 0..h {
+            let v = std.bytes.load_u64_le(src, from + y * src_stride)
+            std.bytes.store_u64_le_slice(mut dst, to + y * dst_stride, v)
+        }
+    } else {
+        for y in 0..h {
+            let a = from + y * src_stride
+            let b = to + y * dst_stride
+            dst[b] = src[a]
+            dst[b + 1] = src[a + 1]
+            if w == 4 {
+                dst[b + 2] = src[a + 2]
+                dst[b + 3] = src[a + 3]
+            }
+        }
+    }
+}
+
+/// Writes a `w` x `h` prediction block to the plane: `p` alone, or the average of `p` and `q`.
+@overflow(wrap) priv fn put(mut plane: [u8], at: u64, stride: u64, w: u64, h: u64, p: [u8], q: [u8], both: bool) {
+    if !both {
+        copy_block(mut plane, at, stride, p, 0, 16, w, h)
+    } else if w == 16 {
+        for y in 0..h {
+            let v = rounded_average(std.simd.u8x16.load_slice(p, y * 16), std.simd.u8x16.load_slice(q, y * 16))
+            std.simd.u8x16.store_slice(v, mut plane, at + y * stride)
+        }
+    } else {
+        for y in 0..h {
+            let to = at + y * stride
+            average_row(mut plane[to..to + w], p[y * 16..y * 16 + w], q[y * 16..y * 16 + w])
+        }
+    }
+}
+
+/// Copies the block whose top left sample is at (x, y) of a reference plane of the same size as the
+/// destination straight into it, when the block lies inside the picture. This is all of motion
+/// compensation for a whole sample displacement without weights, the common case in a still scene.
+priv fn copy_displaced(mut plane: [u8], at: u64, stride: u64, reference: [u8], pw: u64, ph: u64, x: i64, y: i64,
+    w: u64, h: u64) -> bool {
+    if x < 0 || y < 0 || x > (pw - w).to_i64() || y > (ph - h).to_i64() { return false }
+    copy_block(mut plane, at, stride, reference, y.to_u64() * pw + x.to_u64(), pw, w, h)
+    true
+}
+
+@inline @overflow(wrap) priv fn average_row(mut row: [u8], a: [u8], b: [u8]) {
+    let n = std.num.min(row.len(), std.num.min(a.len(), b.len()))
+    for x in 0..n { row[x] = ((a[x].to_u32() + b[x].to_u32() + 1) >> 1).to_u8() }
+}
+
+@inline @overflow(wrap) priv fn weigh_row(mut row: [u8], a: [u8], c: [u8], w0: i32, w1: i32, round: i32,
+    shift: i32, offset: i32) {
+    let n = std.num.min(row.len(), std.num.min(a.len(), c.len()))
+    for x in 0..n {
+        row[x] = clip_pixel(((a[x].to_i32() * w0 + c[x].to_i32() * w1 + round) >> shift) + offset)
+    }
+}
+
+/// Weights of one colour component of a block: w0 and w1 with the combined offset.
+@derive(Copy) struct Blend {
+    w0: i32,
+    w1: i32,
+    offset: i32,
+    shift: i32,
+}
+
+/// Whether the weights leave the samples as they are, which encoders signal for most references.
+@overflow(wrap) fn Blend.unit(b: Blend, both: bool) -> bool {
+    let shift = b.shift & 31
+    let one = if !both { 1i32 << shift } else if shift == 0 { 0i32 } else { 1i32 << (shift - 1) }
+    b.offset == 0 && b.w0 == one && (!both || b.w1 == one)
+}
+
+/// Explicit or implicit weighted prediction (8.4.2.3): from `p` alone with weight w0, or from both.
+@overflow(wrap) priv fn put_weighted(mut plane: [u8], at: u64, stride: u64, w: u64, h: u64, mut p: [u8], q: [u8],
+    both: bool, b: Blend) {
+    let shift = b.shift & 31
+    let round = if shift == 0 { 0i32 } else { 1i32 << (shift - 1) }
+    if b.unit(both) {
+        put(mut plane, at, stride, w, h, p, q, both)
+        return
+    }
+    if !both {
+        // one weighted sample fits sixteen bits: the weight is within -128..=128
+        let weight = std.simd.i16x16.splat(b.w0.to_i16())
+        let half = std.simd.i16x16.splat(round.to_i16())
+        let down = std.simd.i16x16.splat(shift.to_i16())
+        let offset = std.simd.i16x16.splat(b.offset.to_i16())
+        for y in 0..h {
+            let v = ((wide(p, y * 16) * weight + half) >> down) + offset
+            std.simd.u8x16.store_slice(pack(v), mut p, y * 16)
+        }
+        put(mut plane, at, stride, w, h, p, q, false)
+        return
+    }
+    for y in 0..h {
+        let to = at + y * stride
+        weigh_row(mut plane[to..to + w], p[y * 16..y * 16 + w], q[y * 16..y * 16 + w], b.w0, b.w1, round, shift,
+            b.offset)
+    }
+}

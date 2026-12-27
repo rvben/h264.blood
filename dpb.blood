@@ -1,0 +1,414 @@
+// The decoded picture buffer: picture order count (8.2.1), reference picture lists (8.2.4),
+// reference marking (8.2.5) and gaps in frame_num.
+namespace h264
+
+priv const NO_SLOT: u64 = 255
+
+/// What a reference list entry needs to know about its picture.
+@derive(Copy) struct RefEntry {
+    // index into the pool, or NO_SLOT
+    slot: u64,
+    id: u32,
+    poc: i32,
+    long: bool,
+}
+
+priv const NO_REF: RefEntry = RefEntry { slot: 255, id: 0, poc: 0, long: false }
+
+struct Dpb {
+    // reference pictures and reusable buffers
+    pool: Vec<Picture>,
+    max_refs: u64,
+    next_id: u32,
+    // picture order count state of the previous picture
+    prev_poc_msb: i64,
+    prev_poc_lsb: i64,
+    prev_frame_num_offset: i64,
+    prev_frame_num: u64,
+    prev_ref_frame_num: u64,
+    // largest long-term frame index plus one
+    max_long: u64,
+}
+
+fn Dpb.new() -> Dpb {
+    Dpb {
+        pool: [], max_refs: 1, next_id: 1, prev_poc_msb: 0, prev_poc_lsb: 0, prev_frame_num_offset: 0,
+        prev_frame_num: 0, prev_ref_frame_num: 0, max_long: 0,
+    }
+}
+
+fn Dpb.unmark_all(mut d: Dpb) {
+    for i in 0..d.pool.len() { d.pool[i].mark = UNUSED }
+}
+
+fn Dpb.new_id(mut d: Dpb) -> u32 {
+    let id = d.next_id
+    d.next_id = if id == 4294967295 { 1u32 } else { id + 1 }
+    id
+}
+
+/// PicOrderCnt of the current frame. Updates the state that the next picture derives from.
+@overflow(wrap) fn Dpb.picture_order(mut d: Dpb, sps: Sps, h: SliceHeader) -> i32 {
+    let reset = h.idr
+    let max_frame_num = 1i64 << sps.log2_max_frame_num.to_i64()
+    let frame_num = h.frame_num.to_i64()
+    let offset: i64 = if reset {
+        0
+    } else if d.prev_frame_num > h.frame_num {
+        std.num.clamp(d.prev_frame_num_offset + max_frame_num, 0, 1i64 << 40)
+    } else {
+        d.prev_frame_num_offset
+    }
+    d.prev_frame_num_offset = offset
+    d.prev_frame_num = h.frame_num
+    let top: i64 = 0
+    let bottom: i64 = 0
+    if sps.poc_type == 0 {
+        let max_lsb = 1i64 << sps.log2_max_poc_lsb.to_i64()
+        let lsb = h.poc_lsb.to_i64()
+        let prev_msb = if reset { 0i64 } else { d.prev_poc_msb }
+        let prev_lsb = if reset { 0i64 } else { d.prev_poc_lsb }
+        let msb = if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
+            prev_msb + max_lsb
+        } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
+            prev_msb - max_lsb
+        } else {
+            prev_msb
+        }
+        // a damaged stream must not walk out of range
+        msb = std.num.clamp(msb, -(1i64 << 30), 1i64 << 30)
+        top = msb + lsb
+        bottom = top + h.delta_bottom
+        if h.nal_ref_idc != 0 {
+            d.prev_poc_msb = msb
+            d.prev_poc_lsb = lsb
+        }
+    } else if sps.poc_type == 1 {
+        let n = sps.cycle_len.to_i64()
+        let abs = if n != 0 { offset + frame_num } else { 0 }
+        if h.nal_ref_idc == 0 && abs > 0 { abs -= 1 }
+        let expected: i64 = 0
+        if abs > 0 {
+            let per_cycle: i64 = 0
+            for i in 0..sps.cycle_len { per_cycle = per_cycle + sps.cycle[i].to_i64() }
+            let cycles = (abs - 1) / n
+            let rest = (abs - 1) % n
+            expected = cycles * per_cycle
+            for i in 0..rest.to_u64() + 1 { expected = expected + sps.cycle[i % 255].to_i64() }
+        }
+        if h.nal_ref_idc == 0 { expected = expected + sps.offset_for_non_ref_pic }
+        top = expected + h.delta_poc0
+        bottom = top + sps.offset_for_top_to_bottom + h.delta_poc1
+    } else {
+        let t: i64 = if reset {
+            0
+        } else if h.nal_ref_idc == 0 {
+            2 * (offset + frame_num) - 1
+        } else {
+            2 * (offset + frame_num)
+        }
+        top = t
+        bottom = t
+    }
+    std.num.clamp(std.num.min(top, bottom), -(1i64 << 30), 1i64 << 30).to_i32()
+}
+
+/// Sets `wrap` of every short-term reference against `frame_num` (8.2.4.1).
+fn Dpb.number(mut d: Dpb, sps: Sps, frame_num: u64) {
+    let max = 1i64 << sps.log2_max_frame_num.to_i64()
+    for i in 0..d.pool.len() {
+        if d.pool[i].mark == SHORT_TERM {
+            let n = d.pool[i].frame_num.to_i64()
+            d.pool[i].wrap = if d.pool[i].frame_num > frame_num { n - max } else { n }
+        }
+    }
+}
+
+fn Dpb.entry(d: Dpb, slot: u64) -> RefEntry {
+    RefEntry { slot, id: d.pool[slot].id, poc: d.pool[slot].poc, long: d.pool[slot].mark == LONG_TERM }
+}
+
+/// Appends the slots whose mark is `mark` and that `keep` admits, ordered by ascending key.
+fn Dpb.collect(d: Dpb, mut list: [RefEntry; 40], mut n: u64, keys: [i64; 40], order: [u64; 40], count: u64) {
+    let used: [bool; 40] = [false; 40]
+    for _ in 0..count {
+        let best: u64 = NO_SLOT
+        for k in 0..count {
+            if !used[k] && (best == NO_SLOT || keys[k] < keys[best]) { best = k }
+        }
+        used[best] = true
+        if n < 40 {
+            list[n] = d.entry(order[best])
+            n += 1
+        }
+    }
+}
+
+/// Initial list `l` of a P slice (8.2.4.2.1) or of a B slice with current order count `poc`
+/// (8.2.4.2.4). Returns the number of entries.
+fn Dpb.init_list(d: Dpb, b_slice: bool, l: u64, poc: i32, mut list: [RefEntry; 40]) -> u64 {
+    let n: u64 = 0
+    let keys: [i64; 40] = [0i64; 40]
+    let slots: [u64; 40] = [0u64; 40]
+    let count: u64 = 0
+    if b_slice {
+        // list 0 starts with the pictures before the current one, nearest first; list 1 with those after
+        for pass in 0..2 {
+            let before = (pass == 0) == (l == 0)
+            count = 0
+            for i in 0..d.pool.len() {
+                if d.pool[i].mark != SHORT_TERM || d.pool[i].non_existing || count >= 40 { continue }
+                let p = d.pool[i].poc
+                if (p < poc) != before { continue }
+                keys[count] = if before { 0 - p.to_i64() } else { p.to_i64() }
+                slots[count] = i
+                count += 1
+            }
+            d.collect(mut list, mut n, keys, slots, count)
+        }
+    } else {
+        for i in 0..d.pool.len() {
+            if d.pool[i].mark != SHORT_TERM || count >= 40 { continue }
+            keys[count] = 0 - d.pool[i].wrap
+            slots[count] = i
+            count += 1
+        }
+        d.collect(mut list, mut n, keys, slots, count)
+    }
+    count = 0
+    for i in 0..d.pool.len() {
+        if d.pool[i].mark != LONG_TERM || count >= 40 { continue }
+        keys[count] = d.pool[i].long_idx.to_i64()
+        slots[count] = i
+        count += 1
+    }
+    d.collect(mut list, mut n, keys, slots, count)
+    n
+}
+
+fn Dpb.find_short(d: Dpb, pic_num: i64) -> u64 {
+    for i in 0..d.pool.len() {
+        if d.pool[i].mark == SHORT_TERM && d.pool[i].wrap == pic_num { return i }
+    }
+    NO_SLOT
+}
+
+fn Dpb.find_long(d: Dpb, idx: u64) -> u64 {
+    for i in 0..d.pool.len() {
+        if d.pool[i].mark == LONG_TERM && d.pool[i].long_idx == idx { return i }
+    }
+    NO_SLOT
+}
+
+/// Builds the reference lists of one slice (8.2.4). Unused entries hold `NO_REF`.
+fn Dpb.ref_lists(mut d: Dpb, sps: Sps, h: SliceHeader, poc: i32, mut lists: [[RefEntry; 16]; 2])
+    fails { Error } {
+    lists = [[NO_REF; 16]; 2]
+    if h.kind == SLICE_I { return }
+    d.number(sps, h.frame_num)
+    let b_slice = h.kind == SLICE_B
+    let count: u64 = if b_slice { 2 } else { 1 }
+    let max_frame_num = 1i64 << sps.log2_max_frame_num.to_i64()
+    let init: [[RefEntry; 40]; 2] = [[NO_REF; 40]; 2]
+    let sizes: [u64; 2] = [0u64; 2]
+    for l in 0..count {
+        sizes[l] = d.init_list(b_slice, l, poc, mut init[l])
+        if sizes[l] == 0 { fail .Damaged { what: "inter slice without a reference picture" } }
+    }
+    if b_slice && sizes[1] > 1 && sizes[0] == sizes[1] {
+        let same = true
+        for i in 0..sizes[0] {
+            if init[0][i].slot != init[1][i].slot { same = false }
+        }
+        if same {
+            let first = init[1][0]
+            init[1][0] = init[1][1]
+            init[1][1] = first
+        }
+    }
+    for l in 0..count {
+        let active = h.num_ref[l]
+        let list: [RefEntry; 17] = [NO_REF; 17]
+        for i in 0..std.num.min(active, sizes[l]) { list[i] = init[l][i] }
+        let pred = h.frame_num.to_i64()
+        let at: u64 = 0
+        for k in 0..h.n_ops[l] {
+            let op = h.ops[l][k]
+            if at >= active { fail .Damaged { what: "too many reference list modifications" } }
+            let slot = NO_SLOT
+            if op.op == 2 {
+                slot = d.find_long(op.value.to_u64())
+            } else {
+                let diff = op.value.to_i64() + 1
+                if diff > max_frame_num { fail .Damaged { what: "reference picture number out of range" } }
+                let p = if op.op == 0 { pred - diff } else { pred + diff }
+                if p < 0 { p += max_frame_num }
+                if p >= max_frame_num { p -= max_frame_num }
+                pred = p
+                let num = if p > h.frame_num.to_i64() { p - max_frame_num } else { p }
+                slot = d.find_short(num)
+            }
+            if slot == NO_SLOT { fail .Damaged { what: "modification names a missing reference picture" } }
+            let entry = d.entry(slot)
+            let i = active
+            while i > at {
+                list[i] = list[i - 1]
+                i -= 1
+            }
+            list[at] = entry
+            at += 1
+            let w = at
+            for r in at..active + 1 {
+                if list[r].slot != slot {
+                    list[w] = list[r]
+                    w += 1
+                }
+            }
+        }
+        for i in 0..active { lists[l][i] = list[i] }
+    }
+}
+
+/// Removes the short-term reference with the smallest number while the window is full (8.2.5.3).
+fn Dpb.slide(mut d: Dpb, keep: u64) {
+    let limit = std.num.max(d.max_refs, 1)
+    loop (guard: u64 = 0) {
+        let held: u64 = 0
+        let oldest = NO_SLOT
+        for i in 0..d.pool.len() {
+            if d.pool[i].mark == UNUSED { continue }
+            held += 1
+            if d.pool[i].mark == SHORT_TERM && (oldest == NO_SLOT || d.pool[i].wrap < d.pool[oldest].wrap) {
+                oldest = i
+            }
+        }
+        if held + keep <= limit || guard >= 64 { break }
+        if oldest == NO_SLOT {
+            // only long-term pictures are left, which a valid stream does not let happen
+            for i in 0..d.pool.len() {
+                if d.pool[i].mark == LONG_TERM {
+                    d.pool[i].mark = UNUSED
+                    break
+                }
+            }
+        } else {
+            d.pool[oldest].mark = UNUSED
+        }
+        continue(guard + 1)
+    }
+}
+
+/// Applies the marking of the decoded reference picture `cur` (8.2.5) and stores it: `cur` receives
+/// a free buffer in exchange. Returns the slot that now holds the decoded picture.
+fn Dpb.store(mut d: Dpb, sps: Sps, h: SliceHeader, mut cur: Picture) -> u64 {
+    cur.mark = SHORT_TERM
+    cur.frame_num = h.frame_num
+    cur.non_existing = false
+    if h.idr {
+        d.unmark_all()
+        d.max_long = 0
+        if h.long_term_reference {
+            cur.mark = LONG_TERM
+            cur.long_idx = 0
+            d.max_long = 1
+        }
+    } else if h.adaptive_marking {
+        d.number(sps, h.frame_num)
+        let current = h.frame_num.to_i64()
+        for k in 0..h.n_marks {
+            let m = h.marks[k]
+            if m.op == 1 || m.op == 3 {
+                let slot = d.find_short(current - m.a.to_i64() - 1)
+                if slot == NO_SLOT { continue }
+                if m.op == 1 {
+                    d.pool[slot].mark = UNUSED
+                } else if m.b.to_u64() < d.max_long {
+                    let held = d.find_long(m.b.to_u64())
+                    if held != NO_SLOT { d.pool[held].mark = UNUSED }
+                    d.pool[slot].mark = LONG_TERM
+                    d.pool[slot].long_idx = m.b.to_u64()
+                }
+            } else if m.op == 2 {
+                let slot = d.find_long(m.a.to_u64())
+                if slot != NO_SLOT { d.pool[slot].mark = UNUSED }
+            } else if m.op == 4 {
+                d.max_long = std.num.min(m.a.to_u64(), 16)
+                for i in 0..d.pool.len() {
+                    if d.pool[i].mark == LONG_TERM && d.pool[i].long_idx >= d.max_long { d.pool[i].mark = UNUSED }
+                }
+            } else if m.op == 5 {
+                d.unmark_all()
+                d.max_long = 0
+                cur.frame_num = 0
+                cur.poc = 0
+                d.prev_frame_num = 0
+                d.prev_frame_num_offset = 0
+                d.prev_poc_msb = 0
+                d.prev_poc_lsb = std.num.max(0i64 - h.delta_bottom, 0)
+            } else if m.op == 6 {
+                if m.a.to_u64() < d.max_long {
+                    let held = d.find_long(m.a.to_u64())
+                    if held != NO_SLOT { d.pool[held].mark = UNUSED }
+                    cur.mark = LONG_TERM
+                    cur.long_idx = m.a.to_u64()
+                }
+            }
+        }
+        d.slide(1)
+    } else {
+        d.number(sps, h.frame_num)
+        d.slide(1)
+    }
+    d.prev_ref_frame_num = cur.frame_num
+    let slot = d.free_slot()
+    std.mem.swap(mut d.pool[slot], mut cur)
+    slot
+}
+
+/// A buffer that holds no reference picture, made when all of them do.
+fn Dpb.free_slot(mut d: Dpb) -> u64 {
+    for i in 0..d.pool.len() {
+        if d.pool[i].mark == UNUSED { return i }
+    }
+    // only a damaged stream marks more pictures than it declared: the pool never outgrows the limit
+    if d.pool.len() > d.max_refs { return 0 }
+    d.pool.push(Picture.new())
+    d.pool.len() - 1
+}
+
+/// Stores a made-up grey reference picture with the given frame_num.
+fn Dpb.store_blank(mut d: Dpb, sps: Sps, frame_num: u64) {
+    d.number(sps, frame_num)
+    d.slide(1)
+    let slot = d.free_slot()
+    let id = d.new_id()
+    d.pool[slot].alloc(sps.mb_width, sps.mb_height)
+    d.pool[slot].blank()
+    d.pool[slot].id = id
+    d.pool[slot].poc = 0
+    d.pool[slot].frame_num = frame_num
+    d.pool[slot].mark = SHORT_TERM
+    d.pool[slot].non_existing = true
+}
+
+/// Fills a gap in frame_num with non-existing reference frames (8.2.5.2). Where a gap is not
+/// allowed, pictures were lost.
+fn Dpb.fill_gap(mut d: Dpb, sps: Sps, h: SliceHeader) fails { Error } {
+    if h.idr { return }
+    let max = 1u64 << sps.log2_max_frame_num
+    let prev = d.prev_ref_frame_num
+    if h.frame_num == prev || h.frame_num == (prev + 1) % max { return }
+    if !sps.gaps_allowed { fail .Damaged { what: "a reference picture is missing (frame_num gap)" } }
+    let missing = (h.frame_num + max - prev - 1) % max
+    // only the newest of a long gap stay in the buffer
+    let steps = std.num.min(missing, std.num.max(d.max_refs, 1))
+    for i in 0..steps {
+        let n = (h.frame_num + max - steps + i) % max
+        d.store_blank(sps, n)
+        d.prev_ref_frame_num = n
+    }
+    // the frames filled in count towards the wraps of frame_num, which order counts build on
+    let last = (h.frame_num + max - 1) % max
+    if last < d.prev_frame_num { d.prev_frame_num_offset = std.num.clamp(d.prev_frame_num_offset + max.to_i64(), 0, 1i64 << 40) }
+    d.prev_frame_num = d.prev_ref_frame_num
+}

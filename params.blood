@@ -1,0 +1,270 @@
+// Sequence and picture parameter sets (7.3.2.1, 7.3.2.2) with the scaling matrices of 7.4.2.1.1.
+namespace h264
+
+/// Scan position to raster position of a 4x4 block (frame coding).
+priv const ZIGZAG4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+/// Scan position to raster position of an 8x8 block (frame coding).
+priv const ZIGZAG8: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+priv const DEFAULT4_INTRA: [u8; 16] = [6, 13, 20, 28, 13, 20, 28, 32, 20, 28, 32, 37, 28, 32, 37, 42]
+priv const DEFAULT4_INTER: [u8; 16] = [10, 14, 20, 24, 14, 20, 24, 27, 20, 24, 27, 30, 24, 27, 30, 34]
+priv const DEFAULT8_INTRA: [u8; 64] = [
+    6, 10, 13, 16, 18, 23, 25, 27, 10, 11, 16, 18, 23, 25, 27, 29,
+    13, 16, 18, 23, 25, 27, 29, 31, 16, 18, 23, 25, 27, 29, 31, 33,
+    18, 23, 25, 27, 29, 31, 33, 36, 23, 25, 27, 29, 31, 33, 36, 38,
+    25, 27, 29, 31, 33, 36, 38, 40, 27, 29, 31, 33, 36, 38, 40, 42,
+]
+priv const DEFAULT8_INTER: [u8; 64] = [
+    9, 13, 15, 17, 19, 21, 22, 24, 13, 13, 17, 19, 21, 22, 24, 25,
+    15, 17, 19, 21, 22, 24, 25, 27, 17, 19, 21, 22, 24, 25, 27, 28,
+    19, 21, 22, 24, 25, 27, 28, 30, 21, 22, 24, 25, 27, 28, 30, 32,
+    22, 24, 25, 27, 28, 30, 32, 33, 24, 25, 27, 28, 30, 32, 33, 35,
+]
+
+/// The six 4x4 and two 8x8 weighting matrices in raster order.
+@derive(Copy) struct Matrices {
+    m4: [[u8; 16]; 6],
+    m8: [[u8; 64]; 2],
+}
+
+fn Matrices.flat() -> Matrices { Matrices { m4: [[16u8; 16]; 6], m8: [[16u8; 64]; 2] } }
+
+/// A sequence parameter set, as far as decoding needs it.
+@derive(Copy) struct Sps {
+    id: u64,
+    profile: u64,
+    level: u64,
+    matrix_present: bool,
+    matrices: Matrices,
+    log2_max_frame_num: u64,
+    poc_type: u64,
+    log2_max_poc_lsb: u64,
+    delta_pic_order_always_zero: bool,
+    offset_for_non_ref_pic: i64,
+    offset_for_top_to_bottom: i64,
+    cycle_len: u64,
+    cycle: [i32; 255],
+    max_num_ref_frames: u64,
+    gaps_allowed: bool,
+    mb_width: u64,
+    mb_height: u64,
+    frame_mbs_only: bool,
+    direct_8x8_inference: bool,
+    // cropping in luma samples
+    crop_left: u64,
+    crop_right: u64,
+    crop_top: u64,
+    crop_bottom: u64,
+}
+
+/// A placeholder until the first parameter set arrives.
+fn Sps.new() -> Sps {
+    Sps {
+        id: 0, profile: 0, level: 0, matrix_present: false, matrices: Matrices.flat(), log2_max_frame_num: 4,
+        poc_type: 0, log2_max_poc_lsb: 4, delta_pic_order_always_zero: false, offset_for_non_ref_pic: 0,
+        offset_for_top_to_bottom: 0, cycle_len: 0, cycle: [0i32; 255], max_num_ref_frames: 1,
+        gaps_allowed: false, mb_width: 0, mb_height: 0, frame_mbs_only: true, direct_8x8_inference: true,
+        crop_left: 0, crop_right: 0, crop_top: 0, crop_bottom: 0,
+    }
+}
+
+/// Reads one scaling_list() into raster order. False when the list asks for the default matrix.
+priv fn read_scaling_list(mut b: Bits, mut list: [u8], scan: [u8]) -> bool {
+    let last: i64 = 8
+    let next: i64 = 8
+    for j in 0..scan.len() {
+        if next != 0 {
+            let delta = b.se_range(-128, 127).to_i64()
+            next = (last + delta + 256) % 256
+            if j == 0 && next == 0 { return false }
+        }
+        let v = if next == 0 { last } else { next }
+        list[scan[j].to_u64()] = v.to_u8()
+        last = v
+    }
+    true
+}
+
+/// The scaling matrices that follow a present flag. `fallback` holds the matrices that a missing
+/// first list of each kind copies (the defaults for an SPS, those of the SPS for a PPS).
+priv fn read_matrices(mut b: Bits, n8: u64, fallback: Matrices) -> Matrices {
+    let m = Matrices.flat()
+    for i in 0..6 {
+        let list: [u8; 16] = [0u8; 16]
+        if b.flag() {
+            if !read_scaling_list(mut b, mut list, ZIGZAG4) {
+                list = if i < 3 { DEFAULT4_INTRA } else { DEFAULT4_INTER }
+            }
+        } else if i == 0 || i == 3 {
+            list = fallback.m4[i]
+        } else {
+            list = m.m4[i - 1]
+        }
+        m.m4[i] = list
+    }
+    for i in 0..2 {
+        let list: [u8; 64] = [0u8; 64]
+        if i < n8 && b.flag() {
+            if !read_scaling_list(mut b, mut list, ZIGZAG8) {
+                list = if i == 0 { DEFAULT8_INTRA } else { DEFAULT8_INTER }
+            }
+        } else {
+            list = fallback.m8[i]
+        }
+        m.m8[i] = list
+    }
+    m
+}
+
+priv fn default_fallback() -> Matrices {
+    let m = Matrices.flat()
+    m.m4[0] = DEFAULT4_INTRA
+    m.m4[3] = DEFAULT4_INTER
+    m.m8[0] = DEFAULT8_INTRA
+    m.m8[1] = DEFAULT8_INTER
+    m
+}
+
+/// Parses seq_parameter_set_data() and rejects what this decoder cannot decode.
+priv fn parse_sps(mut b: Bits) -> Sps fails { Error } {
+    let profile = b.u(8)
+    let _constraints = b.u(8)
+    let level = b.u(8)
+    let id = b.ue_max(31)
+    let matrix_present = false
+    let matrices = Matrices.flat()
+    let high = profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44
+        || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 138
+        || profile == 139 || profile == 134 || profile == 135
+    if high {
+        let chroma = b.ue_max(3)
+        if chroma == 3 { let _separate = b.flag() }
+        if chroma != 1 { fail .Unsupported { what: "only 4:2:0 chroma is supported" } }
+        let depth_luma = b.ue_max(6)
+        let depth_chroma = b.ue_max(6)
+        if depth_luma != 0 || depth_chroma != 0 { fail .Unsupported { what: "only 8 bit video is supported" } }
+        if b.flag() { fail .Unsupported { what: "lossless transform bypass is not supported" } }
+        matrix_present = b.flag()
+        if matrix_present { matrices = read_matrices(mut b, 2, default_fallback()) }
+    }
+    let log2_max_frame_num = b.ue_max(12) + 4
+    let poc_type = b.ue_max(2)
+    let log2_max_poc_lsb: u64 = 4
+    let always_zero = false
+    let off_non_ref: i64 = 0
+    let off_bottom: i64 = 0
+    let cycle_len: u64 = 0
+    let cycle: [i32; 255] = [0i32; 255]
+    if poc_type == 0 {
+        log2_max_poc_lsb = b.ue_max(12) + 4
+    } else if poc_type == 1 {
+        always_zero = b.flag()
+        off_non_ref = b.se()
+        off_bottom = b.se()
+        cycle_len = b.ue_max(255)
+        for i in 0..cycle_len {
+            cycle[i] = b.se().to_i32()
+        }
+    }
+    let max_num_ref_frames = b.ue_max(16)
+    let gaps_allowed = b.flag()
+    let width = b.ue_max(1u64 << 20) + 1
+    let map_units = b.ue_max(1u64 << 20) + 1
+    let frame_mbs_only = b.flag()
+    if !frame_mbs_only {
+        if b.flag() { fail .Unsupported { what: "interlaced video (MBAFF) is not supported" } }
+    }
+    let direct_8x8_inference = b.flag()
+    let height = if frame_mbs_only { map_units } else { map_units * 2 }
+    if width > MAX_MB_WIDTH || height > MAX_MB_HEIGHT {
+        fail .Unsupported { what: "picture larger than 4096x2304" }
+    }
+    let crop_left: u64 = 0
+    let crop_right: u64 = 0
+    let crop_top: u64 = 0
+    let crop_bottom: u64 = 0
+    if b.flag() {
+        let unit_y: u64 = if frame_mbs_only { 2 } else { 4 }
+        crop_left = b.ue_max(8192) * 2
+        crop_right = b.ue_max(8192) * 2
+        crop_top = b.ue_max(8192) * unit_y
+        crop_bottom = b.ue_max(8192) * unit_y
+        if crop_left + crop_right >= width * 16 || crop_top + crop_bottom >= height * 16 {
+            fail .Damaged { what: "cropping leaves no picture" }
+        }
+    }
+    // The VUI that may follow does not change the decoded samples.
+    if b.bad { fail .Damaged { what: "sequence parameter set is cut or out of range" } }
+    Sps {
+        id, profile, level, matrix_present, matrices, log2_max_frame_num, poc_type, log2_max_poc_lsb,
+        delta_pic_order_always_zero: always_zero, offset_for_non_ref_pic: off_non_ref,
+        offset_for_top_to_bottom: off_bottom, cycle_len, cycle, max_num_ref_frames, gaps_allowed,
+        mb_width: width, mb_height: height, frame_mbs_only, direct_8x8_inference,
+        crop_left, crop_right, crop_top, crop_bottom,
+    }
+}
+
+/// A picture parameter set.
+@derive(Copy) struct Pps {
+    id: u64,
+    sps_id: u64,
+    cabac: bool,
+    bottom_field_pic_order: bool,
+    num_ref_idx_l0: u64,
+    num_ref_idx_l1: u64,
+    weighted_pred: bool,
+    weighted_bipred: u64,
+    pic_init_qp: i32,
+    chroma_qp_offset: i32,
+    chroma_qp_offset2: i32,
+    deblocking_control: bool,
+    constrained_intra: bool,
+    redundant_present: bool,
+    transform_8x8: bool,
+    matrices: Matrices,
+}
+
+/// Parses pic_parameter_set_rbsp() against the sequence parameter sets seen so far.
+priv fn parse_pps(mut b: Bits, sets: [Option<Sps>]) -> Pps fails { Error } {
+    let id = b.ue_max(255)
+    let sps_id = b.ue_max(31)
+    let .Some(sps) = sets[sps_id] else { fail .Damaged { what: "picture parameter set without its sequence parameter set" } }
+    let cabac = b.flag()
+    let bottom = b.flag()
+    if b.ue_max(7) != 0 { fail .Unsupported { what: "slice groups (FMO) are not supported" } }
+    let l0 = b.ue_max(31) + 1
+    let l1 = b.ue_max(31) + 1
+    let weighted_pred = b.flag()
+    let weighted_bipred = b.u(2)
+    let qp = 26 + b.se_range(-26, 25)
+    let _qs = b.se()
+    let chroma_off = b.se_range(-12, 12)
+    let deblocking_control = b.flag()
+    let constrained_intra = b.flag()
+    let redundant_present = b.flag()
+    let transform_8x8 = false
+    let chroma_off2 = chroma_off
+    let matrices = sps.matrices
+    if b.more_rbsp_data() {
+        transform_8x8 = b.flag()
+        if b.flag() {
+            let fallback = if sps.matrix_present { sps.matrices } else { default_fallback() }
+            let n8: u64 = if transform_8x8 { 2 } else { 0 }
+            matrices = read_matrices(mut b, n8, fallback)
+        }
+        chroma_off2 = b.se_range(-12, 12)
+    }
+    if b.bad || weighted_bipred > 2 { fail .Damaged { what: "picture parameter set is cut or out of range" } }
+    Pps {
+        id, sps_id, cabac, bottom_field_pic_order: bottom, num_ref_idx_l0: l0, num_ref_idx_l1: l1,
+        weighted_pred, weighted_bipred, pic_init_qp: qp, chroma_qp_offset: chroma_off,
+        chroma_qp_offset2: chroma_off2, deblocking_control, constrained_intra, redundant_present,
+        transform_8x8, matrices,
+    }
+}

@@ -1,0 +1,158 @@
+// The slice data layer of 7.3.4: the macroblocks of one slice, parsed, reconstructed and recorded.
+namespace h264
+
+/// The distance scale factor of 8.4.1.2.3 between two reference pictures, or 256 where vectors
+/// are not scaled.
+priv fn distance_scale(current: i32, first: RefEntry, second: i32) -> i32 {
+    let td = std.num.clamp(second.to_i64() - first.poc.to_i64(), -128, 127)
+    let tb = std.num.clamp(current.to_i64() - first.poc.to_i64(), -128, 127)
+    if first.long || td == 0 { return 256 }
+    let half = td / 2
+    let tx = (16384 + (if half < 0 { 0 - half } else { half })) / td
+    std.num.clamp((tb * tx + 32) >> 6, -1024, 1023).to_i32()
+}
+
+/// The direct mode scale factors and implicit weights of a B slice.
+priv fn weigh_distances(mut s: Slice) {
+    let second = s.lists[1][0].poc
+    for i in 0..16 { s.dist_scale[i] = distance_scale(s.poc, s.lists[0][i], second) }
+    if s.pps.weighted_bipred != 2 { return }
+    for i in 0..16 {
+        for j in 0..16 {
+            let a = s.lists[0][i]
+            let b = s.lists[1][j]
+            let w1: i32 = 32
+            if !a.long && !b.long && a.poc != b.poc {
+                let scale = distance_scale(s.poc, a, b.poc) >> 2
+                if scale >= -64 && scale <= 128 { w1 = scale }
+            }
+            s.implicit[i * 16 + j] = w1.to_i16()
+        }
+    }
+}
+
+/// An I_PCM macroblock: its samples are in the stream as they are.
+priv fn read_pcm(mut e: Entropy, mb: Mb, s: Slice, mut cur: Picture) fails { Error } {
+    let payload = e.bits.len / 8
+    if e.cabac {
+        let at = e.cab.byte_position()
+        if at + 384 > payload || at + 384 > e.cab.data.len() { fail .Damaged { what: "cut I_PCM macroblock" } }
+        reconstruct_pcm(mb, s, e.cab.data[at..at + 384], mut cur)
+        e.cab.start(at + 384)
+    } else {
+        e.bits.align()
+        let at = e.bits.pos / 8
+        if at + 384 > payload || at + 384 > e.bits.data.len() { fail .Damaged { what: "cut I_PCM macroblock" } }
+        reconstruct_pcm(mb, s, e.bits.data[at..at + 384], mut cur)
+        e.bits.skip(384 * 8)
+    }
+}
+
+/// A skipped macroblock: no syntax, its motion is derived from the neighbours.
+priv fn skip_macroblock(mut mb: Mb, mut s: Slice, col: Picture) {
+    let b_slice = s.head.kind == SLICE_B
+    mb.flags = if b_slice { F_SKIP | F_DIRECT16 } else { F_SKIP }
+    mb.cbp = 0
+    mb.dc = 0
+    mb.shape = if b_slice { PART_8X8 } else { PART_16X16 }
+    s.qp_delta_nonzero = false
+    for p in 0..3 {
+        for y in 0..4 {
+            for x in 0..4 { mb.nz[p][at40(x, y)] = 0 }
+        }
+    }
+    if b_slice {
+        for i in 0..16 { mb.direct[at40(blk_x(i), blk_y(i))] = 1 }
+        let spatial = if s.head.spatial_direct { spatial_direct(mb) } else {
+            Spatial { refs: [-1i8; 2], mv: [ZERO_MV; 2] }
+        }
+        clear_own_refs(mut mb, 2)
+        for i in 0..4 { direct_8x8(mut mb, s, col, spatial, i) }
+    } else {
+        predict_skip(mut mb)
+    }
+}
+
+@overflow(wrap) fn Decoder.decode_slice(mut d: Decoder, sps: Sps, pps: Pps) fails { Error } {
+    d.slices += 1
+    let s = Slice {
+        head: d.header, sps, pps, number: d.slices, mbw: d.mbw, mbh: d.mbh, poc: d.cur.poc,
+        qp: d.header.qp, qp_delta_nonzero: false, skip_run: 0, run_read: false,
+        lists: [[NO_REF; 16]; 2], dist_scale: [0i32; 16], implicit: [0i16; 256],
+    }
+    d.dpb.ref_lists(sps, s.head, s.poc, mut s.lists)?
+    let kind = s.head.kind
+    // the picture whose motion direct prediction reads
+    let col = if kind == SLICE_B { s.lists[1][0].slot } else { s.lists[0][0].slot }
+    if kind != SLICE_I {
+        if col >= d.dpb.pool.len() { fail .Damaged { what: "inter slice without a reference picture" } }
+    }
+    if kind == SLICE_B { weigh_distances(mut s) }
+    d.filters.push(SliceFilter {
+        disable: s.head.deblock_off, offset_a: s.head.offset_a, offset_b: s.head.offset_b,
+        cb_offset: pps.chroma_qp_offset, cr_offset: pps.chroma_qp_offset2,
+    })
+    d.entropy.cabac = pps.cabac
+    if pps.cabac {
+        let at = d.entropy.bits.pos / 8
+        std.mem.swap(mut d.entropy.cab.data, mut d.entropy.bits.data)
+        d.entropy.cab.start(at)
+        d.entropy.cab.init_contexts(if kind == SLICE_I { 0u64 } else { s.head.cabac_init + 1 }, s.qp)
+    }
+    let total = s.mbw * s.mbh
+    let lists: u64 = if kind == SLICE_B { 2 } else { 1 }
+    let addr = s.head.first_mb
+    let more = true
+    while more {
+        if addr >= total { fail .Damaged { what: "slice runs past the picture" } }
+        locate(mut d.mb, s, d.info.view_of(), addr)
+        let skipped = false
+        if kind != SLICE_I {
+            load_motion(mut d.mb, d.cur, d.info.view_of(), s.mbw, lists, pps.cabac)
+            if pps.cabac {
+                skipped = read_skip_flag(mut d.entropy.cab, d.info.view_of(), d.mb, kind == SLICE_B)
+            } else {
+                if !s.run_read {
+                    s.skip_run = d.entropy.bits.ue()
+                    s.run_read = true
+                    if s.skip_run > total - addr { fail .Damaged { what: "skip run past the picture" } }
+                }
+                if s.skip_run > 0 {
+                    s.skip_run -= 1
+                    skipped = true
+                } else {
+                    s.run_read = false
+                }
+            }
+        }
+        if skipped {
+            if kind == SLICE_B {
+                skip_macroblock(mut d.mb, mut s, d.dpb.pool[col])
+            } else {
+                skip_macroblock(mut d.mb, mut s, d.cur)
+            }
+            reconstruct_inter(mut d.mb, s, d.dpb.pool.view_of(), mut d.mc, mut d.cur)?
+        } else {
+            read_macroblock(mut d.entropy, mut d.mb, mut s, d.info.view_of(), d.scales)
+            if d.mb.flags & F_PCM != 0 {
+                s.qp_delta_nonzero = false
+                read_pcm(mut d.entropy, d.mb, s, mut d.cur)?
+            } else if d.mb.flags & F_INTRA != 0 {
+                reconstruct_intra(mut d.mb, s, d.info.view_of(), mut d.cur)
+            } else {
+                derive_motion(mut d.mb, s, d.dpb.pool[col])
+                reconstruct_inter(mut d.mb, s, d.dpb.pool.view_of(), mut d.mc, mut d.cur)?
+            }
+        }
+        store_motion(d.mb, s, mut d.cur)
+        record(d.mb, s, mut d.info.view_of_mut())
+        addr += 1
+        d.done += 1
+        if d.entropy.bits.bad { fail .Damaged { what: "slice data is cut or out of range" } }
+        if pps.cabac {
+            more = d.entropy.cab.terminate() == 0
+        } else {
+            more = s.skip_run > 0 || d.entropy.bits.more_rbsp_data()
+        }
+    }
+}

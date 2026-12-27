@@ -1,0 +1,311 @@
+// Building the samples of a parsed macroblock: intra or inter prediction plus the residual.
+namespace h264
+
+/// Which neighbouring macroblocks intra prediction may read.
+priv fn intra_neighbours(mb: Mb, info: [MbInfo], constrained: bool) -> u32 {
+    let avail: u32 = 0
+    if mb.a != NONE && !(constrained && info[mb.a].flags & F_INTRA == 0) { avail = avail | AVAIL_LEFT }
+    if mb.b != NONE && !(constrained && info[mb.b].flags & F_INTRA == 0) { avail = avail | AVAIL_UP }
+    if mb.c != NONE && !(constrained && info[mb.c].flags & F_INTRA == 0) { avail = avail | AVAIL_UP_RIGHT }
+    if mb.d != NONE && !(constrained && info[mb.d].flags & F_INTRA == 0) { avail = avail | AVAIL_CORNER }
+    avail
+}
+
+/// The availability of the neighbours of the block at (x, y) in units of the block size, given the
+/// availability of the macroblock's neighbours. `right` is the last column.
+priv fn block_neighbours(mbs: u32, x: u64, y: u64, right: u64) -> u32 {
+    let left = x > 0 || mbs & AVAIL_LEFT != 0
+    let up = y > 0 || mbs & AVAIL_UP != 0
+    let corner = if x > 0 && y > 0 {
+        true
+    } else if x > 0 {
+        mbs & AVAIL_UP != 0
+    } else if y > 0 {
+        mbs & AVAIL_LEFT != 0
+    } else {
+        mbs & AVAIL_CORNER != 0
+    }
+    let up_right = if y == 0 {
+        if x < right { mbs & AVAIL_UP != 0 } else { mbs & AVAIL_UP_RIGHT != 0 }
+    } else {
+        x < right
+    }
+    (if left { AVAIL_LEFT } else { 0u32 }) | (if up { AVAIL_UP } else { 0u32 })
+        | (if corner { AVAIL_CORNER } else { 0u32 }) | (if up_right { AVAIL_UP_RIGHT } else { 0u32 })
+}
+
+/// Adds the residual of the 4x4 block whose coefficients start at `from`.
+@overflow(wrap) priv fn add_block(mut mb: Mb, from: u64, count: u8, mut plane: [u8], at: u64, stride: u64) {
+    if from + 16 > 384 { return }
+    if count == 0 || (count == 1 && mb.coef[from] != 0) {
+        if mb.coef[from] != 0 { add_dc(mut plane, at, stride, 4, mut mb.coef[from..from + 16]) }
+    } else {
+        add_idct4(mut plane, at, stride, mut mb.coef[from..from + 16])
+    }
+}
+
+@overflow(wrap) priv fn reconstruct_luma(mut mb: Mb, mut plane: [u8], at: u64, stride: u64) {
+    if mb.cbp & 15 == 0 && mb.flags & F_I16 == 0 { return }
+    if mb.flags & F_T8 != 0 {
+        for i in 0..4 {
+            if (mb.cbp >> i.to_u32()) & 1 == 0 { continue }
+            let to = at + (i >> 1) * 8 * stride + (i & 1) * 8
+            add_idct8(mut plane, to, stride, mut mb.coef[i * 64..i * 64 + 64])
+        }
+    } else {
+        for k in 0..16 {
+            let x = blk_x(k)
+            let y = blk_y(k)
+            let count = mb.nz[0][at40(x, y)]
+            let to = at + y * 4 * stride + x * 4
+            if mb.flags & F_I16 != 0 {
+                if count == 0 {
+                    if mb.coef[k * 16] != 0 { add_dc(mut plane, to, stride, 4, mut mb.coef[k * 16..k * 16 + 16]) }
+                } else {
+                    add_idct4(mut plane, to, stride, mut mb.coef[k * 16..k * 16 + 16])
+                }
+            } else if count != 0 {
+                add_block(mut mb, k * 16, count, mut plane, to, stride)
+            }
+        }
+    }
+}
+
+@overflow(wrap) priv fn reconstruct_chroma(mut mb: Mb, c: u64, mut plane: [u8], at: u64, stride: u64) {
+    if mb.cbp >> 4 == 0 { return }
+    for j in 0..4 {
+        let from = 256 + c * 64 + j * 16
+        let to = at + (j >> 1) * 4 * stride + (j & 1) * 4
+        if mb.nz[c + 1][at40(j & 1, j >> 1)] == 0 {
+            if mb.coef[from] != 0 { add_dc(mut plane, to, stride, 4, mut mb.coef[from..from + 16]) }
+        } else {
+            add_idct4(mut plane, to, stride, mut mb.coef[from..from + 16])
+        }
+    }
+}
+
+@overflow(wrap) priv fn reconstruct_intra(mut mb: Mb, s: Slice, info: [MbInfo], mut cur: Picture) {
+    let neighbours = intra_neighbours(mb, info, s.pps.constrained_intra)
+    let stride = s.mbw * 16
+    let at = mb.y * 16 * stride + mb.x * 16
+    if mb.flags & F_NXN != 0 && mb.flags & F_T8 != 0 {
+        for i in 0..4 {
+            let x = i & 1
+            let y = i >> 1
+            let avail = block_neighbours(neighbours, x, y, 1)
+            let to = at + y * 8 * stride + x * 8
+            predict_square(mut cur.y, to, stride, 8, mb.modes[at40(x * 2, y * 2)], avail)
+            if (mb.cbp >> i.to_u32()) & 1 != 0 { add_idct8(mut cur.y, to, stride, mut mb.coef[i * 64..i * 64 + 64]) }
+        }
+    } else if mb.flags & F_NXN != 0 {
+        for k in 0..16 {
+            let x = blk_x(k)
+            let y = blk_y(k)
+            let avail = block_neighbours(neighbours, x, y, 3)
+            // blocks 3, 11 and 13 have their top right decoded after them, or not at all
+            if k == 3 || k == 11 || k == 13 { avail = avail & ~AVAIL_UP_RIGHT }
+            let to = at + y * 4 * stride + x * 4
+            predict_square(mut cur.y, to, stride, 4, mb.modes[at40(x, y)], avail)
+            let count = mb.nz[0][at40(x, y)]
+            if count != 0 { add_block(mut mb, k * 16, count, mut cur.y, to, stride) }
+        }
+    } else {
+        predict16(mut cur.y, at, stride, mb.i16_mode, neighbours)
+        reconstruct_luma(mut mb, mut cur.y, at, stride)
+    }
+    let cs = s.mbw * 8
+    let cat = mb.y * 8 * cs + mb.x * 8
+    predict_chroma(mut cur.u, cat, cs, mb.chroma_mode, neighbours)
+    reconstruct_chroma(mut mb, 0, mut cur.u, cat, cs)
+    predict_chroma(mut cur.v, cat, cs, mb.chroma_mode, neighbours)
+    reconstruct_chroma(mut mb, 1, mut cur.v, cat, cs)
+}
+
+/// The samples of an I_PCM macroblock: 256 luma and 2 * 64 chroma bytes.
+priv fn reconstruct_pcm(mb: Mb, s: Slice, bytes: [u8], mut cur: Picture) {
+    if bytes.len() < 384 { return }
+    let stride = s.mbw * 16
+    for y in 0..16 {
+        let to = (mb.y * 16 + y) * stride + mb.x * 16
+        for x in 0..16 { cur.y[to + x] = bytes[y * 16 + x] }
+    }
+    let cs = s.mbw * 8
+    for y in 0..8 {
+        let to = (mb.y * 8 + y) * cs + mb.x * 8
+        for x in 0..8 {
+            cur.u[to + x] = bytes[256 + y * 8 + x]
+            cur.v[to + x] = bytes[320 + y * 8 + x]
+        }
+    }
+}
+
+/// Predicts the w x h block at block position (bx, by) of an inter macroblock from the cached
+/// motion of its first block.
+@overflow(wrap) priv fn compensate(mb: Mb, s: Slice, pool: [Picture], mut mc: Mc, mut cur: Picture, bx: u64,
+    by: u64, w: u64, h: u64) fails { Error } {
+    let k = at40(bx, by)
+    let r0 = mb.refs[0][k]
+    let r1: i8 = if s.head.kind == SLICE_B { mb.refs[1][k] } else { -1i8 }
+    let used0 = r0 >= 0
+    let used1 = r1 >= 0
+    if !used0 && !used1 { fail .Damaged { what: "block without a reference picture" } }
+    let slot0 = if used0 { s.lists[0][r0.to_u64() % 16].slot } else { NO_SLOT }
+    let slot1 = if used1 { s.lists[1][r1.to_u64() % 16].slot } else { NO_SLOT }
+    if (used0 && slot0 >= pool.len()) || (used1 && slot1 >= pool.len()) {
+        fail .Damaged { what: "reference index without a picture" }
+    }
+    let both = used0 && used1
+    let pw = s.mbw * 16
+    let ph = s.mbh * 16
+    // how the predictions are combined, for the three components
+    let explicit = s.head.weighted
+    let implicit = !explicit && both && s.pps.weighted_bipred == 2
+    let weigh = explicit || implicit
+    let blend: [Blend; 3] = [Blend { w0: 1, w1: 1, offset: 0, shift: 0 }; 3]
+    if explicit {
+        let a = if used0 { r0.to_u64() % 16 } else { 16 + r1.to_u64() % 16 }
+        let b = 16 + (std.num.max(r1, 0i8)).to_u64() % 16
+        for c in 0..3 {
+            let denom = if c == 0 { s.head.weights.luma_denom } else { s.head.weights.chroma_denom }.to_i32()
+            if both {
+                blend[c] = Blend {
+                    w0: s.head.weights.w[a][c], w1: s.head.weights.w[b][c],
+                    offset: (s.head.weights.o[a][c] + s.head.weights.o[b][c] + 1) >> 1, shift: denom + 1,
+                }
+            } else {
+                blend[c] = Blend { w0: s.head.weights.w[a][c], w1: 0, offset: s.head.weights.o[a][c], shift: denom }
+            }
+        }
+    } else if implicit {
+        let w1 = s.implicit[(r0.to_u64() % 16) * 16 + r1.to_u64() % 16].to_i32()
+        blend = [Blend { w0: 64 - w1, w1, offset: 0, shift: 6 }; 3]
+    }
+    let stride = s.mbw * 16
+    let at = (mb.y * 16 + by * 4) * stride + mb.x * 16 + bx * 4
+    let cs = s.mbw * 8
+    let cat = (mb.y * 8 + by * 2) * cs + mb.x * 8 + bx * 2
+    let ch = h / 2
+    // one reference, a whole sample displacement and no weights: copy from plane to plane
+    if !both {
+        let l: u64 = if used0 { 0 } else { 1 }
+        let slot = if used0 { slot0 } else { slot1 }
+        let mv = mb.mv[l][k]
+        let dx = mv.x.to_i64()
+        let dy = mv.y.to_i64()
+        if (dx | dy) & 7 == 0 && (!weigh || (blend[0].unit(false) && blend[1].unit(false) && blend[2].unit(false))) {
+            let x = (mb.x * 16 + bx * 4).to_i64() + (dx >> 2)
+            let y = (mb.y * 16 + by * 4).to_i64() + (dy >> 2)
+            if copy_displaced(mut cur.y, at, stride, pool[slot].y, pw, ph, x, y, w, h) {
+                // inside for luma is inside for chroma
+                copy_displaced(mut cur.u, cat, cs, pool[slot].u, pw / 2, ph / 2, x >> 1, y >> 1, w / 2, ch)
+                copy_displaced(mut cur.v, cat, cs, pool[slot].v, pw / 2, ph / 2, x >> 1, y >> 1, w / 2, ch)
+                return
+            }
+        }
+    }
+    for l in 0..2 {
+        if (l == 0 && !used0) || (l == 1 && !used1) { continue }
+        let slot = if l == 0 { slot0 } else { slot1 }
+        let mv = mb.mv[l][k]
+        let qx = ((mb.x * 16 + bx * 4) * 4).to_i64() + mv.x.to_i64()
+        let qy = ((mb.y * 16 + by * 4) * 4).to_i64() + mv.y.to_i64()
+        if l == 0 || !used0 {
+            predict_luma(pool[slot].y, pw, ph, qx, qy, h, mut mc.edge, mut mc.mid, mut mc.p0)
+        } else {
+            predict_luma(pool[slot].y, pw, ph, qx, qy, h, mut mc.edge, mut mc.mid, mut mc.p1)
+        }
+    }
+    if weigh {
+        put_weighted(mut cur.y, at, stride, w, h, mut mc.p0, mc.p1, both, blend[0])
+    } else {
+        put(mut cur.y, at, stride, w, h, mc.p0, mc.p1, both)
+    }
+    for c in 0..2 {
+        for l in 0..2 {
+            if (l == 0 && !used0) || (l == 1 && !used1) { continue }
+            let slot = if l == 0 { slot0 } else { slot1 }
+            let mv = mb.mv[l][k]
+            let ex = ((mb.x * 8 + bx * 2) * 8).to_i64() + mv.x.to_i64()
+            let ey = ((mb.y * 8 + by * 2) * 8).to_i64() + mv.y.to_i64()
+            let first = l == 0 || !used0
+            if c == 0 {
+                if first {
+                    predict_chroma_inter(pool[slot].u, pw / 2, ph / 2, ex, ey, ch, mut mc.edge, mut mc.p0)
+                } else {
+                    predict_chroma_inter(pool[slot].u, pw / 2, ph / 2, ex, ey, ch, mut mc.edge, mut mc.p1)
+                }
+            } else {
+                if first {
+                    predict_chroma_inter(pool[slot].v, pw / 2, ph / 2, ex, ey, ch, mut mc.edge, mut mc.p0)
+                } else {
+                    predict_chroma_inter(pool[slot].v, pw / 2, ph / 2, ex, ey, ch, mut mc.edge, mut mc.p1)
+                }
+            }
+        }
+        if c == 0 {
+            if weigh {
+                put_weighted(mut cur.u, cat, cs, w / 2, ch, mut mc.p0, mc.p1, both, blend[1])
+            } else {
+                put(mut cur.u, cat, cs, w / 2, ch, mc.p0, mc.p1, both)
+            }
+        } else {
+            if weigh {
+                put_weighted(mut cur.v, cat, cs, w / 2, ch, mut mc.p0, mc.p1, both, blend[2])
+            } else {
+                put(mut cur.v, cat, cs, w / 2, ch, mc.p0, mc.p1, both)
+            }
+        }
+    }
+}
+
+/// Whether two blocks move alike.
+priv fn same_motion(mb: Mb, lists: u64, a: u64, b: u64) -> bool {
+    if mb.refs[0][a] != mb.refs[0][b] || mb.mv[0][a] != mb.mv[0][b] { return false }
+    lists == 1 || (mb.refs[1][a] == mb.refs[1][b] && mb.mv[1][a] == mb.mv[1][b])
+}
+
+@overflow(wrap) priv fn uniform(mb: Mb, lists: u64, bx: u64, by: u64, w: u64, h: u64) -> bool {
+    let first = at40(bx, by)
+    for y in 0..h {
+        for x in 0..w {
+            if !same_motion(mb, lists, first, at40(bx + x, by + y)) { return false }
+        }
+    }
+    true
+}
+
+/// Motion compensation of the whole macroblock in as large blocks as its motion allows.
+@overflow(wrap) priv fn reconstruct_inter(mut mb: Mb, s: Slice, pool: [Picture], mut mc: Mc, mut cur: Picture)
+    fails { Error } {
+    let lists: u64 = if s.head.kind == SLICE_B { 2 } else { 1 }
+    if uniform(mb, lists, 0, 0, 4, 4) {
+        compensate(mb, s, pool, mut mc, mut cur, 0, 0, 16, 16)?
+    } else if uniform(mb, lists, 0, 0, 4, 2) && uniform(mb, lists, 0, 2, 4, 2) {
+        compensate(mb, s, pool, mut mc, mut cur, 0, 0, 16, 8)?
+        compensate(mb, s, pool, mut mc, mut cur, 0, 2, 16, 8)?
+    } else {
+        for i in 0..4 {
+            let bx = (i & 1) * 2
+            let by = (i >> 1) * 2
+            if uniform(mb, lists, bx, by, 2, 2) {
+                compensate(mb, s, pool, mut mc, mut cur, bx, by, 8, 8)?
+            } else if uniform(mb, lists, bx, by, 2, 1) && uniform(mb, lists, bx, by + 1, 2, 1) {
+                compensate(mb, s, pool, mut mc, mut cur, bx, by, 8, 4)?
+                compensate(mb, s, pool, mut mc, mut cur, bx, by + 1, 8, 4)?
+            } else if uniform(mb, lists, bx, by, 1, 2) && uniform(mb, lists, bx + 1, by, 1, 2) {
+                compensate(mb, s, pool, mut mc, mut cur, bx, by, 4, 8)?
+                compensate(mb, s, pool, mut mc, mut cur, bx + 1, by, 4, 8)?
+            } else {
+                for j in 0..4 {
+                    compensate(mb, s, pool, mut mc, mut cur, bx + (j & 1), by + (j >> 1), 4, 4)?
+                }
+            }
+        }
+    }
+    let stride = s.mbw * 16
+    reconstruct_luma(mut mb, mut cur.y, mb.y * 16 * stride + mb.x * 16, stride)
+    let cs = s.mbw * 8
+    let cat = mb.y * 8 * cs + mb.x * 8
+    reconstruct_chroma(mut mb, 0, mut cur.u, cat, cs)
+    reconstruct_chroma(mut mb, 1, mut cur.v, cat, cs)
+}

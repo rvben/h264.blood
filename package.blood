@@ -1,0 +1,8 @@
+Package {
+    name: "h264"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+    test_caps: [.Fs]
+}

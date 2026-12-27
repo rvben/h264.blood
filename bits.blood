@@ -1,0 +1,133 @@
+// Reading NAL unit payloads: emulation prevention bytes are removed once into a reused buffer, then
+// fixed-length and Exp-Golomb fields are read from it. A read past the end yields zero bits and sets
+// `bad`, so that parsers check once per structure instead of on every field.
+namespace h264
+
+/// Zero bytes kept behind every payload, so that reads near the end need no special case.
+priv const PAD: u64 = 16
+
+/// A bit reader over one raw byte sequence payload (RBSP).
+struct Bits {
+    data: Vec<u8>,
+    // next bit
+    pos: u64,
+    // bits in the payload
+    len: u64,
+    // position of the rbsp stop bit, or 0
+    stop: u64,
+    bad: bool,
+}
+
+fn Bits.new() -> Bits { Bits { data: [], pos: 0, len: 0, stop: 0, bad: false } }
+
+/// Takes over the payload of `nal` from byte `skip`, without emulation prevention bytes.
+fn Bits.load(mut b: Bits, nal: [u8], skip: u64) {
+    b.data.clear()
+    let n = nal.len()
+    let start = std.num.min(skip, n)
+    let from = start
+    let i = start
+    while i < n {
+        let z = std.bytes.find_byte(nal, i, n, 0)
+        if z >= n || n - z < 3 { break }
+        if nal[z + 1] == 0 && nal[z + 2] == 3 {
+            for k in from..z + 2 { b.data.push(nal[k]) }
+            from = z + 3
+            i = z + 3
+        } else {
+            i = z + 1
+        }
+    }
+    for k in from..n { b.data.push(nal[k]) }
+    b.len = b.data.len() * 8
+    b.pos = 0
+    b.bad = false
+    b.stop = 0
+    let last = b.data.len()
+    while last > 0 && b.data[last - 1] == 0 { last -= 1 }
+    if last > 0 {
+        let byte = b.data[last - 1]
+        let low: u64 = 0
+        while (byte >> low.to_u8()) & 1 == 0 { low += 1 }
+        b.stop = (last - 1) * 8 + 7 - low
+    }
+    for _ in 0..PAD { b.data.push(0) }
+}
+
+/// Eight bytes at `i` as one big-endian number. `i + 8 <= d.len()`.
+@inline @overflow(wrap) priv fn be64(d: [u8], i: u64) -> u64 {
+    let s = d[i..i + 8]
+    (s[0].to_u64() << 56) | (s[1].to_u64() << 48) | (s[2].to_u64() << 40) | (s[3].to_u64() << 32)
+        | (s[4].to_u64() << 24) | (s[5].to_u64() << 16) | (s[6].to_u64() << 8) | s[7].to_u64()
+}
+
+/// The next 32 bits, without consuming them.
+@inline @overflow(wrap) fn Bits.peek32(b: Bits) -> u64 {
+    let i = std.num.min(b.pos >> 3, b.data.len() - 8)
+    (be64(b.data, i) << (b.pos & 7)) >> 32
+}
+
+/// Consumes `n` bits.
+@inline @overflow(wrap) fn Bits.skip(mut b: Bits, n: u64) {
+    b.pos += n
+    if b.pos > b.len {
+        b.pos = b.len
+        b.bad = true
+    }
+}
+
+/// An unsigned field of `n` bits, `n <= 32`.
+@inline @overflow(wrap) fn Bits.u(mut b: Bits, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = b.peek32() >> (32 - n)
+    b.skip(n)
+    v
+}
+
+/// One bit.
+@inline fn Bits.flag(mut b: Bits) -> bool { b.u(1) != 0 }
+
+/// ue(v): at most 2^31 - 2; a longer code is bad input and yields 0.
+@overflow(wrap) fn Bits.ue(mut b: Bits) -> u64 {
+    let p = b.peek32()
+    let zeros = std.u64.leading_zeros(p) - 32
+    if zeros >= 31 {
+        b.bad = true
+        return 0
+    }
+    b.skip(zeros)
+    b.u(zeros + 1) - 1
+}
+
+/// se(v).
+@overflow(wrap) fn Bits.se(mut b: Bits) -> i64 {
+    let v = b.ue()
+    let half = ((v + 1) >> 1).to_i64()
+    if v & 1 == 1 { half } else { 0 - half }
+}
+
+/// ue(v) limited to `max`; a larger value is bad input and yields 0.
+fn Bits.ue_max(mut b: Bits, max: u64) -> u64 {
+    let v = b.ue()
+    if v > max {
+        b.bad = true
+        return 0
+    }
+    v
+}
+
+/// se(v) limited to `lo..=hi`.
+fn Bits.se_range(mut b: Bits, lo: i64, hi: i64) -> i32 {
+    let v = b.se()
+    if v < lo || v > hi {
+        b.bad = true
+        return 0
+    }
+    v.to_i32()
+}
+
+/// Whether syntax elements follow before the trailing bits.
+fn Bits.more_rbsp_data(b: Bits) -> bool { b.pos < b.stop }
+
+/// Moves to the next byte boundary.
+@overflow(wrap) fn Bits.align(mut b: Bits) { b.skip((8 - (b.pos & 7)) & 7) }

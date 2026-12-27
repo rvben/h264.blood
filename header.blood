@@ -1,0 +1,190 @@
+// The slice header (7.3.3), with reference list modification, prediction weights and reference
+// marking operations.
+namespace h264
+
+priv const SLICE_P: u64 = 0
+priv const SLICE_B: u64 = 1
+priv const SLICE_I: u64 = 2
+
+/// Entries of one reference list of a frame.
+priv const MAX_LIST: u64 = 16
+/// Largest number of operations read for one list or one marking.
+priv const MAX_OPS: u64 = 66
+
+@derive(Copy) struct ListOp {
+    op: u8,
+    value: u32,
+}
+
+@derive(Copy) struct MarkOp {
+    op: u8,
+    a: u32,
+    b: u32,
+}
+
+/// Explicit prediction weights (7.3.3.2), per list and reference index.
+@derive(Copy) struct Weights {
+    luma_denom: u32,
+    chroma_denom: u32,
+    // [list * 16 + ref] then [y, cb, cr]
+    w: [[i32; 3]; 32],
+    o: [[i32; 3]; 32],
+}
+
+fn Weights.new() -> Weights { Weights { luma_denom: 0, chroma_denom: 0, w: [[0i32; 3]; 32], o: [[0i32; 3]; 32] } }
+
+@derive(Copy) struct SliceHeader {
+    nal_ref_idc: u64,
+    idr: bool,
+    first_mb: u64,
+    kind: u64,
+    pps_id: u64,
+    frame_num: u64,
+    idr_pic_id: u64,
+    poc_lsb: u64,
+    delta_bottom: i64,
+    delta_poc0: i64,
+    delta_poc1: i64,
+    redundant: u64,
+    spatial_direct: bool,
+    num_ref: [u64; 2],
+    n_ops: [u64; 2],
+    ops: [[ListOp; 66]; 2],
+    weighted: bool,
+    weights: Weights,
+    no_output_of_prior: bool,
+    long_term_reference: bool,
+    adaptive_marking: bool,
+    n_marks: u64,
+    marks: [MarkOp; 66],
+    cabac_init: u64,
+    qp: i32,
+    deblock_off: u64,
+    offset_a: i32,
+    offset_b: i32,
+}
+
+fn SliceHeader.new() -> SliceHeader {
+    SliceHeader {
+        nal_ref_idc: 0, idr: false, first_mb: 0, kind: 0, pps_id: 0, frame_num: 0, idr_pic_id: 0,
+        poc_lsb: 0, delta_bottom: 0, delta_poc0: 0, delta_poc1: 0, redundant: 0, spatial_direct: false,
+        num_ref: [0u64; 2], n_ops: [0u64; 2], ops: [[ListOp { op: 0, value: 0 }; 66]; 2], weighted: false,
+        weights: Weights.new(), no_output_of_prior: false, long_term_reference: false,
+        adaptive_marking: false, n_marks: 0, marks: [MarkOp { op: 0, a: 0, b: 0 }; 66], cabac_init: 0,
+        qp: 0, deblock_off: 0, offset_a: 0, offset_b: 0,
+    }
+}
+
+priv fn read_list_ops(mut b: Bits, mut h: SliceHeader, list: u64) fails { Error } {
+    if !b.flag() { return }
+    loop (n: u64 = 0) {
+        let op = b.ue_max(3)
+        if b.bad { fail .Damaged { what: "reference list modification is cut" } }
+        if op == 3 {
+            h.n_ops[list] = n
+            break
+        }
+        if n >= 33 { fail .Damaged { what: "too many reference list modifications" } }
+        let value = b.ue_max(1u64 << 20).to_u32()
+        h.ops[list][n] = ListOp { op: op.to_u8(), value }
+        continue(n + 1)
+    }
+}
+
+priv fn read_weights(mut b: Bits, mut h: SliceHeader) {
+    h.weights.luma_denom = b.ue_max(7).to_u32()
+    h.weights.chroma_denom = b.ue_max(7).to_u32()
+    let lists: u64 = if h.kind == SLICE_B { 2 } else { 1 }
+    for l in 0..lists {
+        for i in 0..h.num_ref[l] {
+            let k = l * 16 + i
+            let luma = 1i32 << h.weights.luma_denom.to_i32()
+            let chroma = 1i32 << h.weights.chroma_denom.to_i32()
+            h.weights.w[k] = [luma, chroma, chroma]
+            h.weights.o[k] = [0i32, 0, 0]
+            if b.flag() {
+                h.weights.w[k][0] = b.se_range(-128, 127)
+                h.weights.o[k][0] = b.se_range(-128, 127)
+            }
+            if b.flag() {
+                for j in 1..3 {
+                    h.weights.w[k][j] = b.se_range(-128, 127)
+                    h.weights.o[k][j] = b.se_range(-128, 127)
+                }
+            }
+        }
+    }
+}
+
+priv fn read_marking(mut b: Bits, mut h: SliceHeader) fails { Error } {
+    if h.idr {
+        h.no_output_of_prior = b.flag()
+        h.long_term_reference = b.flag()
+        return
+    }
+    h.adaptive_marking = b.flag()
+    if !h.adaptive_marking { return }
+    loop (n: u64 = 0) {
+        let op = b.ue_max(6)
+        if b.bad { fail .Damaged { what: "reference marking is cut" } }
+        if op == 0 {
+            h.n_marks = n
+            break
+        }
+        if n >= MAX_OPS { fail .Damaged { what: "too many reference marking operations" } }
+        let a: u32 = 0
+        let second: u32 = 0
+        if op == 1 || op == 3 || op == 2 || op == 4 || op == 6 { a = b.ue_max(1u64 << 20).to_u32() }
+        if op == 3 { second = b.ue_max(32).to_u32() }
+        h.marks[n] = MarkOp { op: op.to_u8(), a, b: second }
+        continue(n + 1)
+    }
+}
+
+/// Parses slice_header() after `first_mb_in_slice`, `slice_type` and `pic_parameter_set_id`, which
+/// the caller has read into `h`.
+priv fn parse_slice_header(mut b: Bits, sps: Sps, pps: Pps, mut h: SliceHeader) fails { Error } {
+    h.frame_num = b.u(sps.log2_max_frame_num)
+    if !sps.frame_mbs_only {
+        if b.flag() { fail .Unsupported { what: "interlaced field pictures are not supported" } }
+    }
+    if h.idr { h.idr_pic_id = b.ue_max(65535) }
+    if sps.poc_type == 0 {
+        h.poc_lsb = b.u(sps.log2_max_poc_lsb)
+        if pps.bottom_field_pic_order { h.delta_bottom = b.se() }
+    } else if sps.poc_type == 1 && !sps.delta_pic_order_always_zero {
+        h.delta_poc0 = b.se()
+        if pps.bottom_field_pic_order { h.delta_poc1 = b.se() }
+    }
+    if pps.redundant_present { h.redundant = b.ue_max(127) }
+    if h.kind == SLICE_B { h.spatial_direct = b.flag() }
+    if h.kind != SLICE_I {
+        h.num_ref[0] = pps.num_ref_idx_l0
+        if h.kind == SLICE_B { h.num_ref[1] = pps.num_ref_idx_l1 }
+        if b.flag() {
+            h.num_ref[0] = b.ue_max(31) + 1
+            if h.kind == SLICE_B { h.num_ref[1] = b.ue_max(31) + 1 }
+        }
+        if h.num_ref[0] > MAX_LIST || h.num_ref[1] > MAX_LIST {
+            fail .Damaged { what: "more than 16 active references" }
+        }
+        read_list_ops(mut b, mut h, 0)?
+        if h.kind == SLICE_B { read_list_ops(mut b, mut h, 1)? }
+    }
+    h.weighted = (pps.weighted_pred && h.kind == SLICE_P) || (pps.weighted_bipred == 1 && h.kind == SLICE_B)
+    if h.weighted { read_weights(mut b, mut h) }
+    if h.nal_ref_idc != 0 { read_marking(mut b, mut h)? }
+    if pps.cabac && h.kind != SLICE_I { h.cabac_init = b.ue_max(2) }
+    let delta = b.se_range(-87, 87)
+    h.qp = pps.pic_init_qp + delta
+    if h.qp < 0 || h.qp > 51 { fail .Damaged { what: "slice quantiser out of range" } }
+    if pps.deblocking_control {
+        h.deblock_off = b.ue_max(2)
+        if h.deblock_off != 1 {
+            h.offset_a = b.se_range(-6, 6) * 2
+            h.offset_b = b.se_range(-6, 6) * 2
+        }
+    }
+    if pps.cabac { b.align() }
+    if b.bad { fail .Damaged { what: "slice header is cut or out of range" } }
+}

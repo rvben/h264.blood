@@ -1,0 +1,14 @@
+/// Decode one 16 by 16 red picture. The access unit contains an SPS, a PPS and an IDR slice.
+/// Each NAL unit has a four-byte length in big-endian order.
+namespace example
+
+fn main() needs { std.sys.Stdio } fails { h264.Error, std.sys.IoError } {
+    let picture = b"\x00\x00\x00\x15\x67\x42\xc0\x0a\xda\x7b\x01\x10\x00\x00\x03\x00\x10\x00\x00\x03\x00\x20\xf1\x22\x6a\x00\x00\x00\x04\x68\xce\x0f\xc8\x00\x00\x00\x17\x65\x88\x84\x05\x7f\xff\xff\x04\x51\x40\x00\x46\xb7\xc7\x00\x01\x2c\x38\xe0\x00\x30\xe5\x80"
+    let decoder = h264.Decoder.new()
+    if decoder.decode(picture)? {
+        let y = decoder.y()[0]
+        let u = decoder.u()[0]
+        let v = decoder.v()[0]
+        std.sys.Stdio.write_out("${decoder.width()}x${decoder.height()} Y=$y Cb=$u Cr=$v\n")?
+    }
+}

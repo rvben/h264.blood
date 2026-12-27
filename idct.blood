@@ -1,0 +1,214 @@
+// Scaling of transform coefficients (8.5.12) and the inverse transforms (8.5.12.2, 8.5.13).
+namespace h264
+
+// normAdjust4x4 (8.5.9) by qP % 6: positions with both coordinates even, both odd, the others
+priv const NORM4: [u8; 18] = [10, 16, 13, 11, 18, 14, 13, 20, 16, 14, 23, 18, 16, 25, 20, 18, 29, 23]
+// normAdjust8x8 by qP % 6 and the six position classes
+priv const NORM8: [u8; 36] = [
+    20, 18, 32, 19, 25, 24, 22, 19, 35, 21, 28, 26, 26, 23, 42, 24, 33, 31,
+    28, 25, 45, 26, 35, 33, 32, 28, 51, 30, 40, 38, 36, 32, 58, 34, 46, 43,
+]
+
+priv fn norm8_class(i: u64, j: u64) -> u64 {
+    if i % 4 == 0 && j % 4 == 0 { return 0 }
+    if i % 2 == 1 && j % 2 == 1 { return 1 }
+    if i % 4 == 2 && j % 4 == 2 { return 2 }
+    if (i % 4 == 0 && j % 2 == 1) || (i % 2 == 1 && j % 4 == 0) { return 3 }
+    if (i % 4 == 0 && j % 4 == 2) || (i % 4 == 2 && j % 4 == 0) { return 4 }
+    5
+}
+
+/// LevelScale4x4 and LevelScale8x8 of the active picture parameter set.
+struct Scales {
+    // [list * 96 + (qp % 6) * 16 + raster position]
+    s4: Vec<i32>,
+    // [list * 384 + (qp % 6) * 64 + raster position]
+    s8: Vec<i32>,
+}
+
+fn Scales.new() -> Scales { Scales { s4: Vec.filled(576, 0i32), s8: Vec.filled(768, 0i32) } }
+
+fn Scales.build(mut s: Scales, m: Matrices) {
+    for list in 0..6 {
+        for rem in 0..6 {
+            for p in 0..16 {
+                let x = p % 4
+                let y = p / 4
+                let class: u64 = if x % 2 == 0 && y % 2 == 0 { 0 } else if x % 2 == 1 && y % 2 == 1 { 1 } else { 2 }
+                s.s4[list * 96 + rem * 16 + p] = m.m4[list][p].to_i32() * NORM4[rem * 3 + class].to_i32()
+            }
+        }
+    }
+    for list in 0..2 {
+        for rem in 0..6 {
+            for p in 0..64 {
+                let class = norm8_class(p / 8, p % 8)
+                s.s8[list * 384 + rem * 64 + p] = m.m8[list][p].to_i32() * NORM8[rem * 6 + class].to_i32()
+            }
+        }
+    }
+}
+
+/// Places the decoded levels of a 4x4 block, scaled, at their raster positions in `block`. `first`
+/// is 1 for blocks whose DC is coded apart.
+@overflow(wrap) priv fn dequant4(found: Coeffs, first: u64, scale: [i32], qp: i32, mut block: [i16]) {
+    if block.len() < 16 || scale.len() < 16 { return }
+    let shift = (qp / 6) % 16
+    for i in 0..found.n {
+        let at = ZIGZAG4[(found.pos[i & 63].to_u64() + first) & 15].to_u64()
+        block[at & 15] = ((((found.level[i & 63] * scale[at & 15]) << shift) + 8) >> 4).to_i16()
+    }
+}
+
+@overflow(wrap) priv fn dequant8(found: Coeffs, scale: [i32], qp: i32, mut block: [i16]) {
+    if block.len() < 64 || scale.len() < 64 { return }
+    let shift = (qp / 6) % 16
+    for i in 0..found.n {
+        let at = ZIGZAG8[found.pos[i & 63].to_u64() & 63].to_u64()
+        block[at & 63] = ((((found.level[i & 63] * scale[at & 63]) << shift) + 32) >> 6).to_i16()
+    }
+}
+
+/// The 4x4 Hadamard transform and scaling of the Intra_16x16 luma DC levels (8.5.10). `out` gets one
+/// value per 4x4 block in raster order.
+@overflow(wrap) priv fn luma_dc(found: Coeffs, scale00: i32, qp: i32, mut out: [i32; 16]) {
+    let c: [i32; 16] = [0i32; 16]
+    for i in 0..found.n {
+        c[ZIGZAG4[found.pos[i & 63].to_u64() & 15].to_u64() & 15] = found.level[i & 63]
+    }
+    let t: [i32; 16] = [0i32; 16]
+    for i in 0..4 {
+        let k = i * 4
+        let (a, b, d, e) = (c[k], c[k + 1], c[k + 2], c[k + 3])
+        t[k] = a + b + d + e
+        t[k + 1] = a + b - d - e
+        t[k + 2] = a - b - d + e
+        t[k + 3] = a - b + d - e
+    }
+    let shift = (qp / 6) % 16
+    for i in 0..4 {
+        let (a, b, d, e) = (t[i], t[i + 4], t[i + 8], t[i + 12])
+        out[i] = a + b + d + e
+        out[i + 4] = a + b - d - e
+        out[i + 8] = a - b - d + e
+        out[i + 12] = a - b + d - e
+    }
+    for i in 0..16 { out[i] = (((out[i] * scale00) << shift) + 32) >> 6 }
+}
+
+/// The 2x2 transform and scaling of the chroma DC levels of one component (8.5.11).
+@overflow(wrap) priv fn chroma_dc(found: Coeffs, scale00: i32, qp: i32, mut out: [i32; 16]) {
+    let c: [i32; 4] = [0i32; 4]
+    for i in 0..found.n { c[found.pos[i & 63].to_u64() & 3] = found.level[i & 63] }
+    let a = c[0] + c[1]
+    let b = c[0] - c[1]
+    let d = c[2] + c[3]
+    let e = c[2] - c[3]
+    let shift = (qp / 6) % 16
+    out[0] = (((a + d) * scale00) << shift) >> 5
+    out[1] = (((b + e) * scale00) << shift) >> 5
+    out[2] = (((a - d) * scale00) << shift) >> 5
+    out[3] = (((b - e) * scale00) << shift) >> 5
+}
+
+@inline(always) priv fn clip_pixel(v: i32) -> u8 {
+    if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+}
+
+/// Adds the inverse 4x4 transform of `block` to the plane at `at` and clears the block.
+@overflow(wrap) priv fn add_idct4(mut plane: [u8], at: u64, stride: u64, mut block: [i16]) {
+    if block.len() < 16 || at + 3 * stride + 4 > plane.len() { return }
+    let t: [i32; 16] = [0i32; 16]
+    for i in 0..4 {
+        let k = i * 4
+        let d0 = block[k].to_i32()
+        let d1 = block[k + 1].to_i32()
+        let d2 = block[k + 2].to_i32()
+        let d3 = block[k + 3].to_i32()
+        let e0 = d0 + d2
+        let e1 = d0 - d2
+        let e2 = (d1 >> 1) - d3
+        let e3 = d1 + (d3 >> 1)
+        t[k] = e0 + e3
+        t[k + 1] = e1 + e2
+        t[k + 2] = e1 - e2
+        t[k + 3] = e0 - e3
+    }
+    let r: [i32; 16] = [0i32; 16]
+    for j in 0..4 {
+        let f0 = t[j]
+        let f1 = t[j + 4]
+        let f2 = t[j + 8]
+        let f3 = t[j + 12]
+        let g0 = f0 + f2
+        let g1 = f0 - f2
+        let g2 = (f1 >> 1) - f3
+        let g3 = f1 + (f3 >> 1)
+        r[j] = (g0 + g3 + 32) >> 6
+        r[j + 4] = (g1 + g2 + 32) >> 6
+        r[j + 8] = (g1 - g2 + 32) >> 6
+        r[j + 12] = (g0 - g3 + 32) >> 6
+    }
+    for y in 0..4 {
+        let row = at + y * stride
+        for x in 0..4 {
+            plane[row + x] = clip_pixel(plane[row + x].to_i32() + r[y * 4 + x])
+        }
+    }
+    for i in 0..16 { block[i] = 0 }
+}
+
+/// A block with only its DC coefficient, of `size` 4 or 8.
+@overflow(wrap) priv fn add_dc(mut plane: [u8], at: u64, stride: u64, size: u64, mut block: [i16]) {
+    if block.len() < 1 || at + (size - 1) * stride + size > plane.len() { return }
+    let dc = (block[0].to_i32() + 32) >> 6
+    block[0] = 0
+    for y in 0..size {
+        let row = at + y * stride
+        for x in 0..size {
+            plane[row + x] = clip_pixel(plane[row + x].to_i32() + dc)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap) priv fn idct8_line(d: [i32; 8]) -> [i32; 8] {
+    let e0 = d[0] + d[4]
+    let e1 = d[5] - d[3] - d[7] - (d[7] >> 1)
+    let e2 = d[0] - d[4]
+    let e3 = d[1] + d[7] - d[3] - (d[3] >> 1)
+    let e4 = (d[2] >> 1) - d[6]
+    let e5 = d[7] - d[1] + d[5] + (d[5] >> 1)
+    let e6 = d[2] + (d[6] >> 1)
+    let e7 = d[3] + d[5] + d[1] + (d[1] >> 1)
+    let f0 = e0 + e6
+    let f1 = e1 + (e7 >> 2)
+    let f2 = e2 + e4
+    let f3 = e3 + (e5 >> 2)
+    let f4 = e2 - e4
+    let f5 = (e3 >> 2) - e5
+    let f6 = e0 - e6
+    let f7 = e7 - (e1 >> 2)
+    [f0 + f7, f2 + f5, f4 + f3, f6 + f1, f6 - f1, f4 - f3, f2 - f5, f0 - f7]
+}
+
+/// Adds the inverse 8x8 transform of `block` to the plane at `at` and clears the block.
+@overflow(wrap) priv fn add_idct8(mut plane: [u8], at: u64, stride: u64, mut block: [i16]) {
+    if block.len() < 64 || at + 7 * stride + 8 > plane.len() { return }
+    let t: [i32; 64] = [0i32; 64]
+    for i in 0..8 {
+        let d: [i32; 8] = [0i32; 8]
+        for x in 0..8 { d[x] = block[i * 8 + x].to_i32() }
+        let g = idct8_line(d)
+        for x in 0..8 { t[i * 8 + x] = g[x] }
+    }
+    for j in 0..8 {
+        let d: [i32; 8] = [0i32; 8]
+        for y in 0..8 { d[y] = t[y * 8 + j] }
+        let g = idct8_line(d)
+        for y in 0..8 {
+            let p = at + y * stride + j
+            plane[p] = clip_pixel(plane[p].to_i32() + ((g[y] + 32) >> 6))
+        }
+    }
+    for i in 0..64 { block[i] = 0 }
+}

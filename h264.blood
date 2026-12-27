@@ -1,0 +1,388 @@
+// An H.264 (ITU-T Rec. H.264) video decoder for progressive 8 bit 4:2:0 streams of the Constrained
+// Baseline, Main and High profiles.
+//
+// The caller hands over one access unit at a time and reads the decoded planes in place. Pictures
+// come out in decoding order; `order_count` gives the output order. Input is untrusted: every
+// defect is reported as an error, after which the decoder waits for an IDR picture or a recovery
+// point. Field pictures, MBAFF, slice groups, data partitioning, SP/SI slices, other chroma formats
+// and higher bit depths are refused.
+namespace h264
+
+/// Why an access unit was not decoded.
+@derive(Show) pub enum Error {
+    Damaged { what: str },
+    Unsupported { what: str },
+}
+
+/// The largest picture: 4096x2304.
+priv const MAX_MB_WIDTH: u64 = 256
+priv const MAX_MB_HEIGHT: u64 = 144
+/// Reference pictures times macroblocks per picture (MaxDpbMbs of level 5.2).
+priv const MAX_DPB_MBS: u64 = 184320
+
+/// A decoder of one video stream.
+pub struct Decoder {
+    sps_sets: Vec<Option<Sps>>,
+    pps_sets: Vec<Option<Pps>>,
+    entropy: Entropy,
+    mb: Mb,
+    info: Vec<MbInfo>,
+    filters: Vec<SliceFilter>,
+    dpb: Dpb,
+    // the picture being decoded, or the newest one that no later picture refers to
+    cur: Picture,
+    mc: Mc,
+    scales: Scales,
+    // the picture parameter set the scales were built from plus one, 0 when stale
+    scales_of: u64,
+    header: SliceHeader,
+    // the first slice header of the picture being decoded, which says how to mark it
+    first: SliceHeader,
+    sps: Sps,
+    mbw: u64,
+    mbh: u64,
+    done: u64,
+    slices: u32,
+    // an IDR picture or a recovery point has been decoded since the last error
+    synced: bool,
+    // a recovery point SEI applies to the next picture, and the pictures to hide after it
+    recovery: bool,
+    recovery_count: u64,
+    hidden: u64,
+    // where the newest picture is: a pool slot, or NO_SLOT for `cur`
+    shown: u64,
+    has_picture: bool,
+    poc: i32,
+    sequence_start: bool,
+    skip_deblock: bool,
+    skip_non_reference: bool,
+}
+
+/// A decoder that has seen nothing yet.
+pub fn Decoder.new() -> Decoder {
+    let sps_sets: Vec<Option<Sps>> = []
+    for _i in 0..32 { sps_sets.push(.None) }
+    let pps_sets: Vec<Option<Pps>> = []
+    for _i in 0..256 { pps_sets.push(.None) }
+    Decoder {
+        sps_sets,
+        pps_sets,
+        entropy: Entropy { bits: Bits.new(), cab: Cabac.new(), vlc: Vlc.new(), cabac: false },
+        mb: Mb.new(),
+        info: [],
+        filters: [],
+        dpb: Dpb.new(),
+        cur: Picture.new(),
+        mc: Mc.new(),
+        scales: Scales.new(),
+        scales_of: 0,
+        header: SliceHeader.new(),
+        first: SliceHeader.new(),
+        sps: Sps.new(),
+        mbw: 0,
+        mbh: 0,
+        done: 0,
+        slices: 0,
+        synced: false,
+        recovery: false,
+        recovery_count: 0,
+        hidden: 0,
+        shown: NO_SLOT,
+        has_picture: false,
+        poc: 0,
+        sequence_start: false,
+        skip_deblock: false,
+        skip_non_reference: false,
+    }
+}
+
+/// Takes a sequence and a picture parameter set received out of band, each a NAL unit with its
+/// header byte and without a start code or length.
+pub fn Decoder.configure(mut d: Decoder, sps: [u8], pps: [u8]) fails { Error } {
+    if sps.len() < 2 || sps[0] & 31 != 7 { fail .Damaged { what: "not a sequence parameter set" } }
+    if pps.len() < 2 || pps[0] & 31 != 8 { fail .Damaged { what: "not a picture parameter set" } }
+    d.take_sps(sps)?
+    d.take_pps(pps)?
+}
+
+/// Decodes one access unit: NAL units, each after its length as 4 big-endian bytes. True when a
+/// new picture is ready.
+pub fn Decoder.decode(mut d: Decoder, unit: [u8]) -> bool fails { Error } {
+    try {
+        d.access_unit(unit)?
+    } catch {
+        e => {
+            d.abandon()
+            fail e
+        }
+    }
+}
+
+/// Forgets all pictures, so that decoding starts again at an IDR picture or a recovery point.
+/// Parameter sets stay.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.abandon()
+    d.has_picture = false
+}
+
+/// Leaves out the deblocking filter. Pictures are then not exact, and errors grow until the next
+/// IDR picture.
+pub fn Decoder.set_skip_deblocking(mut d: Decoder, skip: bool) { d.skip_deblock = skip }
+
+/// Leaves out pictures that no other picture refers to.
+pub fn Decoder.set_skip_non_reference(mut d: Decoder, skip: bool) { d.skip_non_reference = skip }
+
+/// The width of the newest picture in luma samples after cropping, or 0 without a picture.
+pub fn Decoder.width(d: Decoder) -> u64 {
+    if !d.has_picture { return 0 }
+    d.mbw * 16 - d.sps.crop_left - d.sps.crop_right
+}
+
+/// The height of the newest picture in luma samples after cropping, or 0 without a picture.
+pub fn Decoder.height(d: Decoder) -> u64 {
+    if !d.has_picture { return 0 }
+    d.mbh * 16 - d.sps.crop_top - d.sps.crop_bottom
+}
+
+/// The luma plane of the newest picture from its first visible sample: row r starts at
+/// r * `y_stride` and has `width` samples.
+pub fn Decoder.y(d: Decoder) -> [u8] {
+    if !d.has_picture { return d.cur.y[0..0] }
+    let from = d.sps.crop_top * d.mbw * 16 + d.sps.crop_left
+    if d.shown == NO_SLOT { d.cur.y[from..d.cur.y.len()] } else { d.dpb.pool[d.shown].y[from..d.dpb.pool[d.shown].y.len()] }
+}
+
+/// The Cb plane of the newest picture: rows of (width + 1) / 2 samples, `chroma_stride` apart.
+pub fn Decoder.u(d: Decoder) -> [u8] {
+    if !d.has_picture { return d.cur.u[0..0] }
+    let from = d.sps.crop_top / 2 * d.mbw * 8 + d.sps.crop_left / 2
+    if d.shown == NO_SLOT { d.cur.u[from..d.cur.u.len()] } else { d.dpb.pool[d.shown].u[from..d.dpb.pool[d.shown].u.len()] }
+}
+
+/// The Cr plane of the newest picture, laid out like `u`.
+pub fn Decoder.v(d: Decoder) -> [u8] {
+    if !d.has_picture { return d.cur.v[0..0] }
+    let from = d.sps.crop_top / 2 * d.mbw * 8 + d.sps.crop_left / 2
+    if d.shown == NO_SLOT { d.cur.v[from..d.cur.v.len()] } else { d.dpb.pool[d.shown].v[from..d.dpb.pool[d.shown].v.len()] }
+}
+
+/// The distance between rows of the luma plane.
+pub fn Decoder.y_stride(d: Decoder) -> u64 { d.mbw * 16 }
+
+/// The distance between rows of the chroma planes.
+pub fn Decoder.chroma_stride(d: Decoder) -> u64 { d.mbw * 8 }
+
+/// The picture order count of the newest picture: output order among the pictures of a sequence.
+pub fn Decoder.order_count(d: Decoder) -> i32 { d.poc }
+
+/// Whether the newest picture restarts the order counts (an IDR picture or a memory reset), so
+/// that all earlier pictures precede it in output order.
+pub fn Decoder.starts_sequence(d: Decoder) -> bool { d.sequence_start }
+
+fn Decoder.abandon(mut d: Decoder) {
+    d.synced = false
+    d.recovery = false
+    d.hidden = 0
+    d.done = 0
+    d.dpb.unmark_all()
+    d.dpb.prev_poc_msb = 0
+    d.dpb.prev_poc_lsb = 0
+    d.dpb.prev_frame_num_offset = 0
+    d.dpb.prev_frame_num = 0
+    d.dpb.prev_ref_frame_num = 0
+    d.dpb.max_long = 0
+    for i in 0..384 { d.mb.coef[i] = 0 }
+}
+
+fn Decoder.access_unit(mut d: Decoder, unit: [u8]) -> bool fails { Error } {
+    d.done = 0
+    let n = unit.len()
+    let at: u64 = 0
+    while at < n {
+        if n - at < 4 { fail .Damaged { what: "access unit ends inside a length" } }
+        let size = (unit[at].to_u64() << 24) | (unit[at + 1].to_u64() << 16) | (unit[at + 2].to_u64() << 8)
+            | unit[at + 3].to_u64()
+        at += 4
+        if size > n - at { fail .Damaged { what: "a NAL unit is longer than the access unit" } }
+        if size == 0 { continue }
+        d.nal_unit(unit[at..at + size])?
+        at += size
+    }
+    if d.done == 0 { return false }
+    if d.done != d.mbw * d.mbh { fail .Damaged { what: "picture with missing slices" } }
+    d.finish()
+}
+
+fn Decoder.nal_unit(mut d: Decoder, nal: [u8]) fails { Error } {
+    let head = nal[0]
+    if head & 0x80 != 0 { fail .Damaged { what: "forbidden bit set in a NAL header" } }
+    let kind = head & 31
+    if kind == 1 || kind == 5 {
+        d.slice(nal)?
+    } else if kind == 6 {
+        d.take_sei(nal)
+    } else if kind == 7 {
+        d.take_sps(nal)?
+    } else if kind == 8 {
+        d.take_pps(nal)?
+    } else if kind >= 2 && kind <= 4 {
+        fail .Unsupported { what: "data partitioning is not supported" }
+    }
+}
+
+fn Decoder.take_sps(mut d: Decoder, nal: [u8]) fails { Error } {
+    d.entropy.bits.load(nal, 1)
+    let sps = parse_sps(mut d.entropy.bits)?
+    d.sps_sets[sps.id % 32] = .Some(sps)
+    d.scales_of = 0
+}
+
+fn Decoder.take_pps(mut d: Decoder, nal: [u8]) fails { Error } {
+    d.entropy.bits.load(nal, 1)
+    let pps = parse_pps(mut d.entropy.bits, d.sps_sets.view_of())?
+    d.pps_sets[pps.id % 256] = .Some(pps)
+    d.scales_of = 0
+}
+
+/// Looks for a recovery point; all other messages are ignored, and so are defects.
+fn Decoder.take_sei(mut d: Decoder, nal: [u8]) {
+    d.entropy.bits.load(nal, 1)
+    // every message takes at least two bytes, so the loop ends with the data
+    let budget = nal.len() / 2 + 1
+    for _i in 0..budget {
+        if !d.entropy.bits.more_rbsp_data() || d.entropy.bits.bad { return }
+        let kind: u64 = 0
+        let byte = d.entropy.bits.u(8)
+        while byte == 255 && !d.entropy.bits.bad && kind <= nal.len() * 255 {
+            kind += 255
+            byte = d.entropy.bits.u(8)
+        }
+        kind += byte
+        let size: u64 = 0
+        byte = d.entropy.bits.u(8)
+        while byte == 255 && !d.entropy.bits.bad && size <= nal.len() * 255 {
+            size += 255
+            byte = d.entropy.bits.u(8)
+        }
+        size += byte
+        if size > nal.len() { return }
+        if kind == 6 {
+            d.recovery = true
+            d.recovery_count = std.num.min(d.entropy.bits.ue(), 65535)
+            return
+        }
+        for _j in 0..size { let _ = d.entropy.bits.u(8) }
+    }
+}
+
+fn Decoder.slice(mut d: Decoder, nal: [u8]) fails { Error } {
+    d.entropy.bits.load(nal, 1)
+    let first_mb = d.entropy.bits.ue()
+    let slice_type = d.entropy.bits.ue()
+    if slice_type > 9 { fail .Damaged { what: "unknown slice type" } }
+    let kind = slice_type % 5
+    if kind > 2 { fail .Unsupported { what: "SP and SI slices are not supported" } }
+    let pps_id = d.entropy.bits.ue()
+    if pps_id > 255 { fail .Damaged { what: "picture parameter set number out of range" } }
+    let idr = nal[0] & 31 == 5
+    let ref_idc = ((nal[0] >> 5) & 3).to_u64()
+    if d.skip_non_reference && ref_idc == 0 { return }
+    // without a starting point there is nothing to predict from
+    if !d.synced && !idr && !d.recovery && d.done == 0 { return }
+    let .Some(pps) = d.pps_sets[pps_id] else { fail .Damaged { what: "unknown picture parameter set" } }
+    let .Some(sps) = d.sps_sets[pps.sps_id % 32] else { fail .Damaged { what: "unknown sequence parameter set" } }
+    d.header = SliceHeader.new()
+    d.header.nal_ref_idc = ref_idc
+    d.header.idr = idr
+    d.header.first_mb = first_mb
+    d.header.kind = kind
+    d.header.pps_id = pps_id
+    parse_slice_header(mut d.entropy.bits, sps, pps, mut d.header)?
+    // redundant copies of slices are not needed
+    if d.header.redundant > 0 { return }
+    if d.done == 0 {
+        d.begin(sps)?
+    } else {
+        if first_mb != d.done || d.header.frame_num != d.first.frame_num || idr != d.first.idr
+            || sps.mb_width != d.mbw || sps.mb_height != d.mbh {
+            fail .Damaged { what: "slices of different pictures in one access unit" }
+        }
+    }
+    if d.scales_of != pps_id + 1 {
+        d.scales.build(pps.matrices)
+        d.scales_of = pps_id + 1
+    }
+    d.decode_slice(sps, pps)?
+}
+
+/// Prepares for the first slice of a picture.
+fn Decoder.begin(mut d: Decoder, sps: Sps) fails { Error } {
+    if d.header.first_mb != 0 { fail .Damaged { what: "picture without its first slice" } }
+    let n = sps.mb_width * sps.mb_height
+    if n == 0 || sps.mb_width > MAX_MB_WIDTH || sps.mb_height > MAX_MB_HEIGHT {
+        fail .Unsupported { what: "picture larger than 4096x2304" }
+    }
+    let refs = std.num.max(sps.max_num_ref_frames, 1)
+    if refs > MAX_LIST || refs * n > MAX_DPB_MBS { fail .Unsupported { what: "too many reference frames for the picture size" } }
+    if sps.mb_width != d.mbw || sps.mb_height != d.mbh || refs != d.dpb.max_refs {
+        if !d.header.idr && d.synced { fail .Damaged { what: "picture size changed without an IDR picture" } }
+        d.has_picture = false
+        d.dpb.pool.clear()
+        d.dpb.max_refs = refs
+        d.mbw = sps.mb_width
+        d.mbh = sps.mb_height
+        d.info = Vec.filled(n, NO_MB)
+    }
+    if d.shown == NO_SLOT { d.has_picture = false }
+    d.sps = sps
+    if !d.header.idr {
+        if !d.synced {
+            // a grey frame stands in for what came before the recovery point
+            let max = 1u64 << sps.log2_max_frame_num
+            let before = (d.header.frame_num + max - 1) % max
+            d.dpb.unmark_all()
+            d.dpb.store_blank(sps, before)
+            d.dpb.prev_ref_frame_num = before
+            d.dpb.prev_frame_num = before
+            d.hidden = d.recovery_count
+        }
+        d.dpb.fill_gap(sps, d.header)?
+    } else {
+        d.hidden = 0
+    }
+    d.cur.alloc(d.mbw, d.mbh)
+    d.cur.id = d.dpb.new_id()
+    d.cur.poc = d.dpb.picture_order(sps, d.header)
+    d.cur.non_existing = false
+    d.first = d.header
+    d.filters.clear()
+    d.slices = 0
+    for i in 0..d.info.len() { d.info[i].slice = 0 }
+}
+
+fn Decoder.finish(mut d: Decoder) -> bool {
+    if !d.skip_deblock { deblock_picture(mut d.cur, d.info.view_of(), d.filters.view_of(), d.mbw, d.mbh) }
+    d.poc = d.cur.poc
+    d.sequence_start = d.first.idr
+    if d.first.nal_ref_idc != 0 {
+        for k in 0..d.first.n_marks {
+            if d.first.marks[k].op == 5 {
+                d.sequence_start = true
+                d.poc = 0
+            }
+        }
+        d.shown = d.dpb.store(d.sps, d.first, mut d.cur)
+    } else {
+        d.shown = NO_SLOT
+    }
+    d.done = 0
+    d.synced = true
+    d.recovery = false
+    if d.hidden > 0 {
+        d.hidden -= 1
+        d.has_picture = false
+        return false
+    }
+    d.has_picture = true
+    true
+}

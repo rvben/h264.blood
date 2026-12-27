@@ -1,0 +1,333 @@
+// The syntax elements of the macroblock layer (7.3.5) for both entropy coders (9.1 to 9.3).
+namespace h264
+
+struct Entropy {
+    bits: Bits,
+    cab: Cabac,
+    vlc: Vlc,
+    cabac: bool,
+}
+
+/// Whether the neighbour `n` exists and has none of the flags in `mask`.
+@inline priv fn lacks(info: [MbInfo], n: u64, mask: u32) -> u64 {
+    if n != NONE && info[n].flags & mask == 0 { 1 } else { 0 }
+}
+
+/// The context increment condA + condB for a property of the left and upper macroblock.
+@inline priv fn has(info: [MbInfo], n: u64, mask: u32) -> u64 {
+    if n != NONE && info[n].flags & mask != 0 { 1 } else { 0 }
+}
+
+priv fn read_skip_flag(mut c: Cabac, info: [MbInfo], mb: Mb, b_slice: bool) -> bool {
+    let inc = lacks(info, mb.a, F_SKIP) + lacks(info, mb.b, F_SKIP)
+    let base: u64 = if b_slice { 24 } else { 11 }
+    c.decision(base + inc) == 1
+}
+
+/// The part of an intra mb_type after its first bin, as the I slice numbering 1..=25.
+priv fn read_intra_suffix(mut c: Cabac, base: u64, i_slice: bool) -> u64 {
+    if c.terminate() == 1 { return 25 }
+    let t: u64 = 1
+    if c.decision(base + (if i_slice { 3u64 } else { 1u64 })) == 1 { t += 12 }
+    if c.decision(base + (if i_slice { 4u64 } else { 2u64 })) == 1 {
+        t += 4 + 4 * c.decision(base + (if i_slice { 5u64 } else { 2u64 }))
+    }
+    t += 2 * c.decision(base + (if i_slice { 6u64 } else { 3u64 }))
+    t += c.decision(base + (if i_slice { 7u64 } else { 3u64 }))
+    t
+}
+
+/// mb_type in the numbering of the slice type (Tables 7-11, 7-13 and 7-14).
+priv fn read_mb_type(mut e: Entropy, info: [MbInfo], mb: Mb, kind: u64) -> u64 {
+    if !e.cabac {
+        let max: u64 = if kind == SLICE_I { 25 } else if kind == SLICE_P { 30 } else { 48 }
+        return e.bits.ue_max(max)
+    }
+    if kind == SLICE_I {
+        let inc = has(info, mb.a, F_I16 | F_PCM) + has(info, mb.b, F_I16 | F_PCM)
+        if e.cab.decision(3 + inc) == 0 { return 0 }
+        return read_intra_suffix(mut e.cab, 3, true)
+    }
+    if kind == SLICE_P {
+        if e.cab.decision(14) == 0 {
+            if e.cab.decision(15) == 0 {
+                return if e.cab.decision(16) == 0 { 0u64 } else { 3u64 }
+            }
+            return if e.cab.decision(17) == 1 { 1u64 } else { 2u64 }
+        }
+        if e.cab.decision(17) == 0 { return 5 }
+        return 5 + read_intra_suffix(mut e.cab, 17, false)
+    }
+    let inc = lacks(info, mb.a, F_DIRECT16) + lacks(info, mb.b, F_DIRECT16)
+    if e.cab.decision(27 + inc) == 0 { return 0 }
+    if e.cab.decision(30) == 0 { return 1 + e.cab.decision(32) }
+    if e.cab.decision(31) == 0 {
+        let t = e.cab.decision(32) * 4
+        t += e.cab.decision(32) * 2
+        t += e.cab.decision(32)
+        return 3 + t
+    }
+    if e.cab.decision(32) == 0 {
+        let t = e.cab.decision(32) * 4
+        t += e.cab.decision(32) * 2
+        t += e.cab.decision(32)
+        return 12 + t
+    }
+    let b4 = e.cab.decision(32)
+    let b5 = e.cab.decision(32)
+    if b4 == 0 && b5 == 0 { return 20 + e.cab.decision(32) }
+    if b4 == 1 && b5 == 0 { return 11 }
+    if b4 == 1 { return 22 }
+    if e.cab.decision(32) == 0 { return 23 }
+    23 + read_intra_suffix(mut e.cab, 32, false)
+}
+
+priv fn read_sub_type(mut e: Entropy, b_slice: bool) -> u64 {
+    if !e.cabac { return e.bits.ue_max(if b_slice { 12u64 } else { 3u64 }) }
+    if !b_slice {
+        if e.cab.decision(21) == 1 { return 0 }
+        if e.cab.decision(22) == 0 { return 1 }
+        return if e.cab.decision(23) == 1 { 2u64 } else { 3u64 }
+    }
+    if e.cab.decision(36) == 0 { return 0 }
+    if e.cab.decision(37) == 0 { return 1 + e.cab.decision(39) }
+    let t: u64 = 3
+    if e.cab.decision(38) == 1 {
+        if e.cab.decision(39) == 1 { return 11 + e.cab.decision(39) }
+        t = 7
+    }
+    let high = e.cab.decision(39)
+    let low = e.cab.decision(39)
+    t + 2 * high + low
+}
+
+/// ref_idx of the partition whose first block is `at`, of `count` active references.
+priv fn read_ref_idx(mut e: Entropy, mb: Mb, list: u64, at: u64, count: u64) -> u64 {
+    if !e.cabac {
+        if count == 2 { return 1 - e.bits.u(1) }
+        return e.bits.ue_max(count - 1)
+    }
+    let inc: u64 = 0
+    if mb.refs[list][at - 1] > 0 && mb.direct[at - 1] == 0 { inc += 1 }
+    if mb.refs[list][at - 8] > 0 && mb.direct[at - 8] == 0 { inc += 2 }
+    let v: u64 = 0
+    while e.cab.decision(54 + inc) == 1 {
+        v += 1
+        inc = if v == 1 { 4u64 } else { 5u64 }
+        if v >= count {
+            e.bits.bad = true
+            return 0
+        }
+    }
+    v
+}
+
+/// One component of mvd_lX (9.3.2.3): `sum` is the sum of the neighbours' absolute values.
+priv fn read_mvd_comp(mut c: Cabac, base: u64, sum: u64) -> i16 {
+    let inc: u64 = if sum > 32 { 2 } else if sum > 2 { 1 } else { 0 }
+    if c.decision(base + inc) == 0 { return 0i16 }
+    let v: u64 = 1
+    while v < 9 && c.decision(base + std.num.min(v + 2, 6)) == 1 { v += 1 }
+    if v >= 9 { v = 9 + c.exp_golomb(3, 32768) }
+    let value = v.to_i64()
+    if c.bypass() == 1 { value = 0 - value }
+    value.to_i16()
+}
+
+/// mvd_lX of the partition whose first block is `at`.
+priv fn read_mvd(mut e: Entropy, mb: Mb, list: u64, at: u64) -> Mv {
+    if !e.cabac {
+        let x = e.bits.se_range(-65536, 65536)
+        let y = e.bits.se_range(-65536, 65536)
+        return Mv { x: x.to_i16(), y: y.to_i16() }
+    }
+    let a = mb.mvd_abs[list][at - 1]
+    let b = mb.mvd_abs[list][at - 8]
+    let x = read_mvd_comp(mut e.cab, 40, a[0].to_u64() + b[0].to_u64())
+    let y = read_mvd_comp(mut e.cab, 47, a[1].to_u64() + b[1].to_u64())
+    Mv { x, y }
+}
+
+priv fn read_t8_flag(mut e: Entropy, info: [MbInfo], mb: Mb) -> bool {
+    if !e.cabac { return e.bits.flag() }
+    e.cab.decision(399 + has(info, mb.a, F_T8) + has(info, mb.b, F_T8)) == 1
+}
+
+/// The predicted or explicitly coded mode of one intra 4x4 or 8x8 block.
+priv fn read_intra_mode(mut e: Entropy, predicted: i8) -> i8 {
+    let rem: u64 = 0
+    if !e.cabac {
+        if e.bits.flag() { return predicted }
+        rem = e.bits.u(3)
+    } else {
+        if e.cab.decision(68) == 1 { return predicted }
+        rem = e.cab.decision(69)
+        rem += 2 * e.cab.decision(69)
+        rem += 4 * e.cab.decision(69)
+    }
+    let v = rem.to_i8()
+    if v < predicted { v } else { v + 1i8 }
+}
+
+priv fn chroma_predicted(info: [MbInfo], n: u64) -> u64 {
+    if n != NONE && info[n].flags & F_INTRA != 0 && info[n].flags & F_PCM == 0 && info[n].chroma_mode != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn read_chroma_mode(mut e: Entropy, info: [MbInfo], mb: Mb) -> u64 {
+    if !e.cabac { return e.bits.ue_max(3) }
+    let inc = chroma_predicted(info, mb.a) + chroma_predicted(info, mb.b)
+    if e.cab.decision(64 + inc) == 0 { return 0 }
+    if e.cab.decision(67) == 0 { return 1 }
+    if e.cab.decision(67) == 0 { return 2 }
+    3
+}
+
+// coded_block_pattern of me(v) for 4:2:0, by codeNum (Table 9-4)
+priv const CBP_INTRA: [u8; 48] = [
+    47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26,
+    28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
+]
+priv const CBP_INTER: [u8; 48] = [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44,
+    33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
+]
+
+/// The luma bits of a neighbour as context of coded_block_pattern.
+priv fn cbp_of(info: [MbInfo], n: u64) -> u32 {
+    if n == NONE || info[n].flags & F_PCM != 0 {
+        15
+    } else {
+        info[n].cbp
+    }
+}
+
+priv fn chroma_cbp_of(info: [MbInfo], n: u64, min: u32) -> u64 {
+    if n == NONE { return 0 }
+    if info[n].flags & F_PCM != 0 || (info[n].cbp >> 4) >= min { 1 } else { 0 }
+}
+
+priv fn read_cbp(mut e: Entropy, info: [MbInfo], mb: Mb, intra: bool) -> u32 {
+    if !e.cabac {
+        let code = e.bits.ue_max(47)
+        return if intra { CBP_INTRA[code].to_u32() } else { CBP_INTER[code].to_u32() }
+    }
+    let left = cbp_of(info, mb.a)
+    let up = cbp_of(info, mb.b)
+    let cbp: u32 = 0
+    for i in 0..4 {
+        let a = if i & 1 == 1 { (cbp >> (i - 1).to_u32()) & 1 } else { (left >> (i + 1).to_u32()) & 1 }
+        let b = if i >= 2 { (cbp >> (i - 2).to_u32()) & 1 } else { (up >> (i + 2).to_u32()) & 1 }
+        let inc: u64 = (if a == 0 { 1u64 } else { 0u64 }) + (if b == 0 { 2u64 } else { 0u64 })
+        cbp = cbp | (e.cab.decision(73 + inc).to_u32() << i.to_u32())
+    }
+    let inc = chroma_cbp_of(info, mb.a, 1) + 2 * chroma_cbp_of(info, mb.b, 1)
+    if e.cab.decision(77 + inc) == 1 {
+        let inc2 = chroma_cbp_of(info, mb.a, 2) + 2 * chroma_cbp_of(info, mb.b, 2)
+        cbp = cbp | (if e.cab.decision(81 + inc2) == 1 { 32u32 } else { 16u32 })
+    }
+    cbp
+}
+
+priv fn read_qp_delta(mut e: Entropy, previous_nonzero: bool) -> i64 {
+    if !e.cabac { return e.bits.se_range(-26, 25).to_i64() }
+    let inc: u64 = if previous_nonzero { 1 } else { 0 }
+    let v: u64 = 0
+    while e.cab.decision(60 + inc) == 1 {
+        v += 1
+        inc = if v == 1 { 2u64 } else { 3u64 }
+        if v > 52 {
+            e.bits.bad = true
+            return 0
+        }
+    }
+    let half = ((v + 1) >> 1).to_i64()
+    if v & 1 == 1 { half } else { 0 - half }
+}
+
+// ctxIdxOffset of each block category, and the 8x8 significance maps (Table 9-43)
+priv const CBF_OFFSET: [u64; 5] = [85, 89, 93, 97, 101]
+priv const SIG_OFFSET: [u64; 6] = [105, 120, 134, 149, 152, 402]
+priv const LAST_OFFSET: [u64; 6] = [166, 181, 195, 210, 213, 417]
+priv const ABS_OFFSET: [u64; 6] = [227, 237, 247, 257, 266, 426]
+priv const SIG8: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5,
+    4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7,
+    7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11,
+    12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13, 11, 14, 10, 12,
+]
+priv const LAST8: [u8; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4,
+    5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
+]
+
+/// residual_block_cabac() without its coded_block_flag: the significance map, then the levels from
+/// the highest position down. `max` is 4, 15, 16 or 64 for category `cat`.
+@overflow(wrap) priv fn residual_cabac(mut c: Cabac, cat: u64, max: u64, mut out: Coeffs) -> u64 {
+    // the engine in locals for the length of the block, so that it stays in registers
+    let a = c.a
+    let data: [u8] = c.data
+    let sig = SIG_OFFSET[cat % 6]
+    let last = LAST_OFFSET[cat % 6]
+    let n: u64 = 0
+    let i: u64 = 0
+    let ended = false
+    if max == 64 {
+        while i < 63 {
+            if a.decision(data, mut c.ctx, sig + SIG8[i].to_u64()) == 1 {
+                out.pos[n & 63] = i.to_u8()
+                n += 1
+                if a.decision(data, mut c.ctx, last + LAST8[i].to_u64()) == 1 {
+                    ended = true
+                    break
+                }
+            }
+            i += 1
+        }
+    } else {
+        while i + 1 < max {
+            if a.decision(data, mut c.ctx, sig + i) == 1 {
+                out.pos[n & 63] = i.to_u8()
+                n += 1
+                if a.decision(data, mut c.ctx, last + i) == 1 {
+                    ended = true
+                    break
+                }
+            }
+            i += 1
+        }
+    }
+    if !ended {
+        out.pos[n & 63] = (max - 1).to_u8()
+        n += 1
+    }
+    let abs = ABS_OFFSET[cat % 6]
+    let cap: u64 = if cat == 3 { 3 } else { 4 }
+    let ones: u64 = 0
+    let greater: u64 = 0
+    let k = n
+    while k > 0 {
+        k -= 1
+        let inc: u64 = if greater != 0 { 0 } else { std.num.min(4, 1 + ones) }
+        let level: u64 = 1
+        if a.decision(data, mut c.ctx, abs + inc) == 1 {
+            let ctx = abs + 5 + std.num.min(cap, greater)
+            level = 2
+            while level < 15 && a.decision(data, mut c.ctx, ctx) == 1 { level += 1 }
+            if level == 15 { level = 15 + a.exp_golomb(data, 0, 1u64 << 20) }
+            greater += 1
+        } else {
+            ones += 1
+        }
+        let v = level.to_i32()
+        out.level[k & 63] = if a.bypass(data) == 1 { 0 - v } else { v }
+    }
+    c.a = a
+    out.n = n
+    n
+}

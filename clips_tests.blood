@@ -1,0 +1,263 @@
+/// Every clip in testdata decodes to the pictures that ffmpeg gives: each constant holds the FNV-1a
+/// hashes of the Y, U and V samples of the pictures, in decoding order. The clips marked "random
+/// syntax" come from a generator that draws the syntax elements at random within the rules.
+namespace h264
+
+// x264 Constrained Baseline: CAVLC, P slices, three references, all partitions, cropped
+const BASELINE: [u64; 8] = [
+    0x63540e0d739ed8d7, 0x62f8e2d8afb1ab4f, 0x9ce096076ab0e60b, 0xac95f3bec71937d7,
+    0x2bbd9659aa476126, 0x1b0e8ca5832c7d33, 0xec7014da3c14be85, 0x2a8369dbca3f9562
+]
+
+// x264 Main during a fade: CABAC, B slices with temporal direct, weighted prediction
+const MAIN_TEMPORAL: [u64; 14] = [
+    0x85539c78c99b2725, 0x6dd46d3ffe9d4b74, 0x48a8447d0d08549f, 0xddf1b4940b7c8961,
+    0x618dde77948b1476, 0x61619fe569acb869, 0x3e2f998a961e535c, 0x345a5251b3f23905,
+    0xa73dd9eb89c3d1f9, 0xcbdc842e7af54da7, 0x0f15527a1528fb25, 0xf0bdb11f95f2c547,
+    0x1cbcc141ae718073, 0x85539c78c99b2725
+]
+
+// x264 High: 8x8 transform, JVT matrices, spatial direct, three slices, cropped
+const HIGH: [u64; 12] = [
+    0x4deaa29f787c73dd, 0x43b1df952b88a2c8, 0x730628a1f55a404c, 0x7d96b3532032c1f8,
+    0xbb3258fb97287f2c, 0x431d078d7fec75cc, 0xa9eda42525d1b3ab, 0x1a9c837ae8428039,
+    0x4b38edc7e7359c08, 0x98a5c5727c77ecf0, 0x32444d5d9dc81e05, 0xb5c15c342293c7c3
+]
+
+// x264 High with CAVLC, 8x8 transform and B slices
+const HIGH_CAVLC: [u64; 10] = [
+    0xa3c14632059498a0, 0xef34eb75b4a39cc7, 0x7a1f172e0639cea8, 0x6f426a5409c8ac5e,
+    0x03ab6b9513b32623, 0xee6e13f519711311, 0xa0e3b811537e77e0, 0xaa91b7beebbd5eb8,
+    0xd59f308cedf1e455, 0x7ce38083d50eae1a
+]
+
+// written by hand: I_PCM between predicted macroblocks, CABAC
+const PCM: [u64; 3] = [
+    0x1d8303db5a6011e7, 0x9e1b90b28e657461, 0x96aa3f4f52308d87
+]
+
+// random syntax: long-term references, memory management operations, list reordering, explicit weights
+const REFERENCES: [u64; 30] = [
+    0x155a7f6ba0d400dd, 0x83bbbf324d0ca4f0, 0xac9de35da8752879, 0x448018db1631c30b,
+    0xb01b28c1210b3664, 0x4446aca8c966f02e, 0x577e7eb1eb2f4037, 0xd7745bec3baac07f,
+    0x8100744ac1f68e02, 0x60f610153ff28f9e, 0x05aad02ba8913de3, 0x6a7bb60da733a030,
+    0xade686dcc02f8da5, 0xd733e8b7154a694b, 0x50d06698ae14bc41, 0xde7e63552a7552b4,
+    0x18e82139a045981b, 0x9cabe8bed3bc48cb, 0x7b5c2ac8e6f54a05, 0x6ab7006673b60b4b,
+    0xcdc3e04346caa104, 0x7f70f89c43a3ed93, 0xe2071b02d18204f0, 0xebe86219fa68ddc1,
+    0xf9afcfea84252d94, 0x8bdeb7e8d3735719, 0x794168c1cf9ac144, 0x91a7b243c7c7087b,
+    0x26b8dac16a583e4c, 0x4bdd8dc5071a12bb
+]
+
+// random syntax: frame number gaps, memory reset, picture order count type 1
+const GAPS: [u64; 30] = [
+    0xc42cf882b99dd9b4, 0x1319de5828150f15, 0xe08fde7d51fbedc7, 0x64b2a247865fd41f,
+    0x6f3ff73105b54630, 0x2598f9362662212d, 0x6c56af5149fad992, 0x0ba8ac31197b5334,
+    0x195175063fa20d0b, 0x0494f592618a6d00, 0x021c36d5bbc09899, 0x6943c7c5f9fd4764,
+    0x19d68aac2119a605, 0x3d942d2ab952dc2c, 0x0e46c2a9283e50e5, 0x353e4c5ce574c90d,
+    0x95a5691474e29214, 0xc4ad97361678ea53, 0xf7f4adc250aa0e59, 0x34159ee2f840a820,
+    0xb40567a0d89d6a87, 0x9789afacc5c0e613, 0x607c1fec88b50702, 0xfea943ae6e954509,
+    0x275c0dbbc7a69c8d, 0x628574e1f0365b8e, 0x73d9448f81181af1, 0x95e0f3c62b83eee6,
+    0x66aebea06f78586d, 0x0d3bd84a9cc3385f
+]
+
+// random syntax: B slices with explicit weights and temporal direct
+const WEIGHTS: [u64; 16] = [
+    0xbf263a145d6c9855, 0xae5a1b891444866c, 0xbc4e65a7e3df90b4, 0xfed3e919551b1657,
+    0xe9886bf8c40b756c, 0xff4a80929bb66a12, 0x2881af076ca1f537, 0xe0f7b238311c117a,
+    0x6a2c1da666c72b47, 0x7734e52b5df05fb4, 0xaab58ef8639fcd77, 0x1cf9c781aee07079,
+    0xb898b936f5319518, 0x08a106107c7b6081, 0xba081859c3b4254c, 0x988d3b813f34d035
+]
+
+// random syntax: B slices with implicit weights and spatial direct
+const IMPLICIT: [u64; 20] = [
+    0x4cc71c0ec749e61c, 0x29c7f1f8586e1e16, 0x14cbb2e7aa3c3397, 0x988849e2e42cca3b,
+    0xc74c7687b5c74618, 0x0671bedd583a780a, 0x63111bc64ecca43b, 0x53c086e9936dcbca,
+    0x8ce7eb4bbfca93e6, 0x7fbf21dc737e8bf8, 0x5138c50ab6f5ba9a, 0x8d3e581b90e29c6f,
+    0xc151dec0e8c58791, 0x739c766a9aad5377, 0xf17ecc3fc0dc7c24, 0x81f5b661ca4cf8db,
+    0xdd180baf33c1c0a5, 0xb62fde8a4a5a01a0, 0xb88d9c82c01674c2, 0x278a69a425fd3213
+]
+
+// the first pictures of an Apple VideoToolbox High profile stream, as cameras produce them
+const VIDEOTOOLBOX: [u64; 8] = [
+    0x595acaaa869f2532, 0x1ab73418aa773eb8, 0x882a62fbdff3b526, 0x8530494eed88e88e,
+    0x16c0b7bfd7af9c40, 0x41ea16998e6e272c, 0x0374133062890f39, 0x126e4ab5fb75af28
+]
+
+// x264 with periodic intra refresh and recovery points
+const REFRESH: [u64; 40] = [
+    0xed4bcd167e784a76, 0x8966b3d4d7f4e9ce, 0x63c45afcf453f7cf, 0x2b8d035c7b8b2152,
+    0x19ebff8455a6c4de, 0x6befcf6e94dd989e, 0x02ec1af03a544c86, 0x9747d0dadb6d51a4,
+    0xd11ef4d6da8a0c72, 0xf82e4979ee5dec37, 0x64603af2778d46b0, 0x2ba6717343999c74,
+    0x06d04c82cdd3bce9, 0x562837332f1235ef, 0xb5044b9e2a9b4d7b, 0xb56f3ea01ef729fd,
+    0x0caf3c90bc6c7470, 0xe5b4508dfe956507, 0x4c4148fcb824770f, 0xfd93c088c6d86a8a,
+    0x2e27b4053a1f06e7, 0x4fa9cf026c4d900f, 0x67579acecebffdc2, 0xc94dc22c5017958e,
+    0xf1140a10a24c214f, 0x2c7a757997429d28, 0x5e5f48352a667f4e, 0xfa3c8737f6a41776,
+    0x9f2e165cc91e0115, 0x3a8f77e1bb73b8ca, 0xc205a9008066afd8, 0x7729ef59cb33276a,
+    0x02a47e19110fce6b, 0xb77d0acdfff58671, 0xa903425770404815, 0x41055960c0638d7b,
+    0x5678f196c4f21961, 0x1072a44b2a5eb1c4, 0x95ef2de479fb072e, 0x191140ae8f5d57ba
+]
+
+// x264 Constrained Baseline with an IDR picture every five pictures
+const SEQUENCES: [u64; 15] = [
+    0x8b6cfe460a9a22fa, 0x8b6cfe460a9a22fa, 0x41e9d750184828c4, 0x41e9d750184828c4,
+    0x9e387875540f9878, 0x138d286927c565e6, 0x9a22a1fb0ed98124, 0x800ae9457cd065c1,
+    0xbc0ba32eeb76e96b, 0xf0701af65394c6b9, 0xec9931abec14ae6f, 0x94c779a9d670bcf0,
+    0x2d59975432282a78, 0x2d59975432282a78, 0x62bd04efdfd80019
+]
+
+fn hash_plane(mut hash: u64, plane: [u8], stride: u64, width: u64, height: u64) {
+    for y in 0..height {
+        for x in 0..width { hash = fnv_step(hash, plane[y * stride + x]) }
+    }
+}
+
+@overflow(wrap) fn fnv_step(hash: u64, byte: u8) -> u64 { (hash ^ byte.to_u64()) * 0x100000001b3 }
+
+fn picture_hash(d: Decoder) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    let w = d.width()
+    let h = d.height()
+    hash_plane(mut hash, d.y(), d.y_stride(), w, h)
+    hash_plane(mut hash, d.u(), d.chroma_stride(), (w + 1) / 2, (h + 1) / 2)
+    hash_plane(mut hash, d.v(), d.chroma_stride(), (w + 1) / 2, (h + 1) / 2)
+    hash
+}
+
+fn push_unit(mut unit: Vec<u8>, data: [u8], from: u64, to: u64) {
+    let n = to - from
+    unit.push((n >> 24).to_u8())
+    unit.push((n >> 16).to_u8())
+    unit.push((n >> 8).to_u8())
+    unit.push(n.to_u8())
+    for i in from..to { unit.push(data[i]) }
+}
+
+/// Splits an Annex B stream into length prefixed access units.
+fn split(data: [u8]) -> Vec<Vec<u8>> {
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i + 3)
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    let units: Vec<Vec<u8>> = []
+    let unit: Vec<u8> = []
+    let has_slice = false
+    for k in 0..starts.len() {
+        let from = starts[k]
+        let to = if k + 1 < starts.len() { starts[k + 1] - 3 } else { data.len() }
+        while to > from && data[to - 1] == 0 { to -= 1 }
+        if to <= from { continue }
+        let kind = data[from] & 31
+        let slice = kind == 1 || kind == 5
+        let first = slice && to - from > 1 && data[from + 1] & 0x80 != 0
+        if has_slice && (first || (kind >= 6 && kind <= 9)) {
+            units.push(std.mem.take(mut unit))
+            has_slice = false
+        }
+        push_unit(mut unit, data, from, to)
+        if slice { has_slice = true }
+    }
+    if unit.len() > 0 { units.push(unit) }
+    units
+}
+
+fn clip(name: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read("testdata/$name.h264")?
+    split(data.view_of())
+}
+
+fn check_clip(name: str, width: u64, height: u64, hashes: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let units = clip(name)?
+    let d = Decoder.new()
+    let pictures: u64 = 0
+    for k in 0..units.len() {
+        try {
+            if d.decode(units[k].view_of())? {
+                assert pictures < hashes.len()
+                assert d.width() == width && d.height() == height
+                assert picture_hash(d) == hashes[pictures]
+                pictures += 1
+            }
+        } catch {
+            _e => assert false
+        }
+    }
+    assert pictures == hashes.len()
+}
+
+test "baseline decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("baseline", 100, 76, BASELINE)?
+    }
+}
+
+test "main temporal decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("main_temporal", 96, 80, MAIN_TEMPORAL)?
+    }
+}
+
+test "high decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("high", 100, 76, HIGH)?
+    }
+}
+
+test "high cavlc decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("high_cavlc", 96, 80, HIGH_CAVLC)?
+    }
+}
+
+test "pcm decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("pcm", 80, 64, PCM)?
+    }
+}
+
+test "references decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("references", 16, 64, REFERENCES)?
+    }
+}
+
+test "gaps decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("gaps", 28, 32, GAPS)?
+    }
+}
+
+test "weights decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("weights", 48, 30, WEIGHTS)?
+    }
+}
+
+test "implicit decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("implicit", 24, 30, IMPLICIT)?
+    }
+}
+
+test "videotoolbox decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("videotoolbox", 640, 360, VIDEOTOOLBOX)?
+    }
+}
+
+test "refresh decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("refresh", 96, 64, REFRESH)?
+    }
+}
+
+test "sequences decodes like ffmpeg" {
+    provide { std.sys.Host } {
+        check_clip("sequences", 64, 48, SEQUENCES)?
+    }
+}

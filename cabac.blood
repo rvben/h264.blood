@@ -1,0 +1,134 @@
+// Context-adaptive binary arithmetic decoding (9.3). `value` keeps up to 48 bits of the stream left
+// of the nine bit window of the standard, so that most decisions need no refill.
+namespace h264
+
+priv const CONTEXTS: u64 = 460
+
+/// The registers of the arithmetic decoding engine, apart so that a loop can hold them in locals.
+@derive(Copy) struct Arith {
+    // next byte to load
+    pos: u64,
+    value: u64,
+    range: u64,
+    // bits held below the window
+    cnt: u64,
+}
+
+struct Cabac {
+    // payload of the slice, borrowed from the bit reader while the slice is decoded
+    data: Vec<u8>,
+    a: Arith,
+    // pStateIdx * 2 + valMPS per context
+    ctx: [u8; 460],
+}
+
+fn Cabac.new() -> Cabac { Cabac { data: [], a: Arith { pos: 0, value: 0, range: 510, cnt: 0 }, ctx: [0u8; 460] } }
+
+/// Sets all context variables for a slice (9.3.1.1). `table` is 0 for I, else cabac_init_idc + 1.
+@overflow(wrap) fn Cabac.init_contexts(mut c: Cabac, table: u64, qp: i32) {
+    let q = std.num.clamp(qp, 0, 51)
+    for i in 0..CONTEXTS {
+        let k = i * 2
+        let (m, n) = if table == 0 {
+            (CTX_INIT_I[k], CTX_INIT_I[k + 1])
+        } else if table == 1 {
+            (CTX_INIT_P0[k], CTX_INIT_P0[k + 1])
+        } else if table == 2 {
+            (CTX_INIT_P1[k], CTX_INIT_P1[k + 1])
+        } else {
+            (CTX_INIT_P2[k], CTX_INIT_P2[k + 1])
+        }
+        let pre = std.num.clamp(((m.to_i32() * q) >> 4) + n.to_i32(), 1, 126)
+        c.ctx[i] = if pre <= 63 { ((63 - pre) * 2).to_u8() } else { ((pre - 64) * 2 + 1).to_u8() }
+    }
+}
+
+/// Starts the arithmetic decoding engine at byte `at` of the payload (9.3.1.2).
+@overflow(wrap) fn Cabac.start(mut c: Cabac, at: u64) {
+    let p = std.num.min(at, c.data.len() - 8)
+    c.a = Arith { pos: p + 5, value: be64(c.data, p) >> 24, range: 510, cnt: 31 }
+}
+
+/// Loads four more bytes. Past the payload the stream continues with zeros.
+@inline @overflow(wrap) priv fn Arith.refill(mut a: Arith, data: [u8]) {
+    let p = std.num.min(a.pos, data.len() - 8)
+    a.value = (a.value << 32) | (be64(data, p) >> 32)
+    a.pos = p + 4
+    a.cnt += 32
+}
+
+/// DecodeDecision with context `i` (9.3.3.2.1).
+@inline(always) @overflow(wrap) fn Arith.decision(mut a: Arith, data: [u8], mut ctx: [u8; 460], i: u64) -> u64 {
+    let s = ctx[i].to_u64()
+    let lps = RANGE_LPS[((a.range >> 6) & 3) * 128 + (s & 127)].to_u64()
+    let range = a.range - lps
+    let limit = range << a.cnt
+    let bit = s & 1
+    let next = NEXT_MPS[s & 127]
+    if a.value >= limit {
+        a.value -= limit
+        range = lps
+        bit = bit ^ 1
+        next = NEXT_LPS[s & 127]
+    }
+    ctx[i] = next
+    let shift = std.u64.leading_zeros(range) - 55
+    a.range = range << shift
+    a.cnt -= shift
+    if a.cnt < 8 { a.refill(data) }
+    bit
+}
+
+/// DecodeBypass.
+@inline(always) @overflow(wrap) fn Arith.bypass(mut a: Arith, data: [u8]) -> u64 {
+    a.cnt -= 1
+    let limit = a.range << a.cnt
+    let bit: u64 = 0
+    if a.value >= limit {
+        a.value -= limit
+        bit = 1
+    }
+    if a.cnt < 8 { a.refill(data) }
+    bit
+}
+
+/// The k-th order Exp-Golomb suffix of 9.3.2.3, in bypass bins. Orders are limited so that damaged
+/// input ends; `limit` or more is returned as `limit`.
+@overflow(wrap) fn Arith.exp_golomb(mut a: Arith, data: [u8], k: u64, limit: u64) -> u64 {
+    let order = k
+    let base: u64 = 0
+    while a.bypass(data) == 1 {
+        base += 1u64 << order
+        order += 1
+        if order > 20 { return limit }
+    }
+    let rest: u64 = 0
+    while order > 0 {
+        order -= 1
+        rest = (rest << 1) | a.bypass(data)
+    }
+    std.num.min(base + rest, limit)
+}
+
+/// DecodeDecision with context `i`.
+@inline(always) fn Cabac.decision(mut c: Cabac, i: u64) -> u64 { c.a.decision(c.data, mut c.ctx, i) }
+
+/// DecodeBypass.
+@inline(always) fn Cabac.bypass(mut c: Cabac) -> u64 { c.a.bypass(c.data) }
+
+/// DecodeTerminate.
+@overflow(wrap) fn Cabac.terminate(mut c: Cabac) -> u64 {
+    c.a.range -= 2
+    if c.a.value >= c.a.range << c.a.cnt { return 1 }
+    let shift = std.u64.leading_zeros(c.a.range) - 55
+    c.a.range = c.a.range << shift
+    c.a.cnt -= shift
+    if c.a.cnt < 8 { c.a.refill(c.data) }
+    0
+}
+
+/// The byte at which data following a terminate decision starts (I_PCM).
+@overflow(wrap) fn Cabac.byte_position(c: Cabac) -> u64 { (c.a.pos * 8 - c.a.cnt + 7) >> 3 }
+
+/// The k-th order Exp-Golomb suffix of 9.3.2.3.
+fn Cabac.exp_golomb(mut c: Cabac, k: u64, limit: u64) -> u64 { c.a.exp_golomb(c.data, k, limit) }
