@@ -8,7 +8,7 @@ CAVLC, multiple slices and weighted prediction.
 ## Install
 
 ```sh
-blood pkg add github:rvben/h264.blood@v0.1.0 --name h264
+blood pkg add github:rvben/h264.blood@v0.1.1 --name h264
 ```
 
 This repository uses Blood 0.0.23. Blood is pre-alpha.
