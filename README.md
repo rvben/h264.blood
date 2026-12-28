@@ -87,6 +87,16 @@ timestamps, display order and colour conversion.
 Set `BLOOD` to the compiler path if `blood` is outside your search path.
 Only the optional reference check uses FFmpeg.
 
+## Related Blood libraries
+
+- [bitstream.blood](https://github.com/rvben/bitstream.blood) Read H.264 and H.265 picture headers for hardware decoding.
+- [rtsp.blood](https://github.com/rvben/rtsp.blood) Negotiate camera streams and parse RTSP, SDP and RTP packets.
+- [vision.blood](https://github.com/rvben/vision.blood) Prepare images for detection, measure motion and track objects.
+- [onnx.blood](https://github.com/rvben/onnx.blood) Run float32 models with an installed copy of ONNX Runtime.
+- [rtc.blood](https://github.com/rvben/rtc.blood) Send media over WebRTC with an experimental transport.
+- [onvif.blood](https://github.com/rvben/onvif.blood) Discover cameras, request stream URLs and control pan, tilt and zoom.
+- [mqtt.blood](https://github.com/rvben/mqtt.blood) Publish events and subscribe to commands over MQTT 3.1.1.
+
 ## License
 
 [MIT](LICENSE). See [NOTICE](NOTICE) for the BSD-2-Clause attribution
