@@ -87,6 +87,18 @@ timestamps, display order and colour conversion.
 Set `BLOOD` to the compiler path if `blood` is outside your search path.
 Only the optional reference check uses FFmpeg.
 
+## Try another compiler
+
+From the repository root, run the checks and [example](example/main.blood)
+with a specific Blood executable. Use an absolute path to the unpacked compiler.
+
+```sh
+make compat BLOOD=/path/to/blood
+```
+
+The target prints the compiler version, ignores workspace toolchain pins for this
+run and reruns the tests without cached verdicts.
+
 ## Related Blood libraries
 
 - [bitstream.blood](https://github.com/rvben/bitstream.blood) Read H.264 and H.265 picture headers for hardware decoding.
